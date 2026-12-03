@@ -64,6 +64,7 @@ use crate::ui::settings_win::{
 };
 use crate::windows_extra::companions::{
     add_tray_icon, context_menu_logical_size, create_tray_hicon, desktop_widget_logical_size,
+    load_app_hicon,
     remove_tray_icon, render_alttab_frame, render_chat_drawer_frame, render_color_picker_frame,
     render_context_menu_frame, render_desktop_widget_frame, render_dictation_pill_frame,
     render_start_menu_frame, render_taskbar_frame, ContextMenuAction, ContextMenuMode,
@@ -638,17 +639,30 @@ fn handle_cli_args() -> bool {
     }
 }
 
+fn cached_window_icons() -> (HICON, HICON) {
+    static ICONS: OnceLock<(isize, isize)> = OnceLock::new();
+    let (lg, sm) = *ICONS.get_or_init(|| {
+        let large = load_app_hicon(32);
+        let small = load_app_hicon(16);
+        (large.0 as isize, small.0 as isize)
+    });
+    (HICON(lg as *mut _), HICON(sm as *mut _))
+}
+
 unsafe fn register_class(
     hinst: windows::Win32::Foundation::HMODULE,
     name: &str,
     wndproc: windows::Win32::UI::WindowsAndMessaging::WNDPROC,
 ) {
+    let (h_icon, h_icon_sm) = cached_window_icons();
     let cls = HSTRING::from(name);
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: wndproc,
         hInstance: hinst.into(),
+        hIcon: h_icon,
+        hIconSm: h_icon_sm,
         lpszClassName: PCWSTR(cls.as_ptr()),
         ..Default::default()
     };
@@ -661,12 +675,15 @@ unsafe fn register_class_cursor(
     wndproc: windows::Win32::UI::WindowsAndMessaging::WNDPROC,
     cursor_id: PCWSTR,
 ) {
+    let (h_icon, h_icon_sm) = cached_window_icons();
     let cls = HSTRING::from(name);
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: wndproc,
         hInstance: hinst.into(),
+        hIcon: h_icon,
+        hIconSm: h_icon_sm,
         hCursor: LoadCursorW(None, cursor_id).unwrap_or_default(),
         lpszClassName: PCWSTR(cls.as_ptr()),
         ..Default::default()

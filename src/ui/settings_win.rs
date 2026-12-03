@@ -531,11 +531,9 @@ pub fn render_settings_frame(
     fill_rrect(surf, full, 12.0, c.bg);
     stroke_rrect(surf, Rect::new(0.5, 0.5, SETTINGS_W as f32 - 1.0, SETTINGS_H as f32 - 1.0), 12.0, Rgba::hex(0x282830), 1.0);
 
-    // ─── TOP BAR (exact match to WinDock screenshot) ───
+    // ─── TOP BAR (unified WinDock brand header) ───
     let logo_r = Rect::new(22.0, 14.0, 22.0, 22.0);
-    fill_rrect(surf, logo_r, 5.0, Rgba::hex(0x18181d));
-    stroke_rrect(surf, logo_r, 5.0, Rgba::hex(0x2e2e36), 1.0);
-    draw_icon(gpu, surf, Icon::NotchLogo, Rect::new(25.0, 17.0, 16.0, 16.0), Rgba::hex(0xd8d8df), 1.6);
+    crate::render::icons::draw_windock_logo_badge(gpu, surf, logo_r, c.accent, false);
 
     draw_text_left(surf, gpu, "WinDock", Rect::new(54.0, 12.0, 100.0, 26.0), font, 14.0, 650, c.t_pri);
     draw_text_left(surf, gpu, concat!("v", env!("CARGO_PKG_VERSION")), Rect::new(124.0, 13.0, 80.0, 24.0), "GeistMono", 11.0, 450, c.t_mut);
@@ -2088,9 +2086,7 @@ fn render_page_about(ctx: &mut PageDrawCtx, st: &AppState) {
     fill_rrect(ctx.surf, hero, 12.0, ctx.c.ctrl_bg);
     stroke_rrect(ctx.surf, hero, 12.0, ctx.c.ctrl_border, 1.0);
     let badge = Rect::new(hero.x + 18.0, hero.y + 18.0, 48.0, 48.0);
-    fill_rrect(ctx.surf, badge, 12.0, Rgba::hex(0x0c0c0e));
-    stroke_rrect(ctx.surf, badge, 12.0, ctx.c.accent.with_alpha(0.6), 1.0);
-    draw_icon(ctx.gpu, ctx.surf, Icon::NotchLogo, Rect::new(badge.x + 11.0, badge.y + 11.0, 26.0, 26.0), ctx.c.white, 2.0);
+    crate::render::icons::draw_windock_logo_badge(ctx.gpu, ctx.surf, badge, ctx.c.accent, false);
     draw_text_left(ctx.surf, ctx.gpu, concat!("WinDock v", env!("CARGO_PKG_VERSION"), " (Native Rust)"), Rect::new(hero.x + 80.0, hero.y + 18.0, hero.w - 100.0, 22.0), ctx.font, 15.0, 700, ctx.c.white);
     draw_text_left(ctx.surf, ctx.gpu, "Direct3D 11 · Direct2D · DirectWrite · DirectComposition · Zero WebView/Electron", Rect::new(hero.x + 80.0, hero.y + 44.0, hero.w - 100.0, 20.0), ctx.font, 12.0, 450, ctx.c.t_sec);
     *ctx.y += 104.0;

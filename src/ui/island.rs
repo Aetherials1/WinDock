@@ -2309,9 +2309,7 @@ fn draw_tab_notices(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: R
         }
         if !drew_logo {
             if n.app.eq_ignore_ascii_case("WinDock") {
-                fill_rrect(surf, badge, 8.0, Rgba::from_u8(16, 16, 22, 255));
-                stroke_rrect(surf, badge, 8.0, pal.accent.with_alpha(0.65), 1.0);
-                draw_icon(gpu, surf, Icon::NotchLogo, Rect::new(badge.x + 6.5, badge.y + 6.5, 17.0, 17.0), pal.text_primary, 1.8);
+                crate::render::icons::draw_windock_logo_badge(gpu, surf, badge, pal.accent, false);
             } else {
                 fill_rrect(surf, badge, 8.0, n.accent.with_alpha(0.22));
                 stroke_rrect(surf, badge, 8.0, n.accent.with_alpha(0.55), 0.9);

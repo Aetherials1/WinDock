@@ -6,19 +6,21 @@ use crate::render::canvas::{
     fill_circle, fill_rrect, stroke_rrect, Rect,
 };
 use crate::render::dcomp::{GpuCore, WindowSurface};
-use crate::render::icons::{draw_icon, Icon};
+use crate::render::icons::{draw_icon, draw_windock_logo_badge, Icon};
 use crate::core::time::LocalTime;
 use crate::ui::island::{draw_widget_card_content, FrameHits, UiAction};
-use windows::core::HSTRING;
+use windows::core::{PCWSTR, HSTRING};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyMenu, GetCursorPos,
-    SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP,
+    LoadImageW, SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, WM_APP,
 };
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 10;
@@ -78,59 +80,71 @@ pub enum TaskbarHit {
     ShowDesktop,
 }
 
-/// Creates a crisp 32x32 native Win32 HICON (rounded obsidian icon + white notch + lilac/green pixels)
-pub fn create_tray_hicon() -> HICON {
-    let size = 32usize;
-    let mut bgra = vec![0u8; size * size * 4];
-    let mut set_px = |x: usize, y: usize, r: u8, g: u8, b: u8, a: u8| {
-        let i = (y * size + x) * 4;
-        bgra[i] = b;
-        bgra[i + 1] = g;
-        bgra[i + 2] = r;
-        bgra[i + 3] = a;
-    };
-
-    for y in 3..29 {
-        for x in 2..30 {
-            let dx = ((x as f32 - 15.5).abs() - 9.5).max(0.0);
-            let dy = ((y as f32 - 15.5).abs() - 8.5).max(0.0);
-            let d = dx.hypot(dy);
-            if d <= 4.6 {
-                let border = d >= 3.3;
-                set_px(x, y, if border { 130 } else { 14 }, if border { 115 } else { 14 }, if border { 165 } else { 18 }, 255);
-            }
-        }
-    }
-    for y in 5..=14 {
-        for x in 7..=24 {
-            let dx = ((x as f32 - 15.5).abs() - 5.5).max(0.0);
-            let dy = (y as f32 - 10.5).max(0.0);
-            if dx.hypot(dy) <= 3.6 {
-                set_px(x, y, 245, 244, 248, 255);
-            }
-        }
-    }
-    for y in 8..=11 {
-        for x in 10..=13 { set_px(x, y, 195, 166, 255, 255); }
-        for x in 16..=21 { set_px(x, y, 48, 209, 88, 255); }
-    }
-
+/// Loads WinDock's multi-resolution Win32 HICON from the embedded executable icon resource `#1`,
+/// falling back cleanly to decoding the embedded `windock-32.png` asset.
+pub fn load_app_hicon(px_size: i32) -> HICON {
     unsafe {
-        let hcolor = CreateBitmap(size as i32, size as i32, 1, 32, Some(bgra.as_ptr() as _));
-        let mask = vec![0u8; size * size / 8];
-        let hmask = CreateBitmap(size as i32, size as i32, 1, 1, Some(mask.as_ptr() as _));
-        let info = ICONINFO {
-            fIcon: true.into(),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: hmask,
-            hbmColor: hcolor,
-        };
-        let icon = CreateIconIndirect(&info).unwrap_or_default();
-        let _ = DeleteObject(hcolor);
-        let _ = DeleteObject(hmask);
-        icon
+        if let Ok(hinst) = GetModuleHandleW(None) {
+            if let Ok(h) = LoadImageW(
+                hinst,
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
+                px_size,
+                px_size,
+                LR_DEFAULTCOLOR,
+            ) {
+                if !h.is_invalid() {
+                    return HICON(h.0);
+                }
+            }
+        }
     }
+    create_embedded_png_hicon()
+}
+
+/// Decodes embedded `assets/logo/windock-32.png` into a 32x32 native Win32 HICON.
+fn create_embedded_png_hicon() -> HICON {
+    const PNG_32: &[u8] = include_bytes!("../../assets/logo/windock-32.png");
+    let dec = png::Decoder::new(std::io::Cursor::new(PNG_32));
+    if let Ok(mut reader) = dec.read_info() {
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        if let Ok(info) = reader.next_frame(&mut buf) {
+            let w = info.width as usize;
+            let h = info.height as usize;
+            let mut bgra = vec![0u8; w * h * 4];
+            for i in 0..(w * h) {
+                let s = i * 4;
+                if s + 3 < buf.len() {
+                    bgra[s] = buf[s + 2];
+                    bgra[s + 1] = buf[s + 1];
+                    bgra[s + 2] = buf[s];
+                    bgra[s + 3] = buf[s + 3];
+                }
+            }
+            unsafe {
+                let hcolor = CreateBitmap(w as i32, h as i32, 1, 32, Some(bgra.as_ptr() as _));
+                let mask = vec![0u8; (w * h) / 8];
+                let hmask = CreateBitmap(w as i32, h as i32, 1, 1, Some(mask.as_ptr() as _));
+                let icon_info = ICONINFO {
+                    fIcon: true.into(),
+                    xHotspot: 0,
+                    yHotspot: 0,
+                    hbmMask: hmask,
+                    hbmColor: hcolor,
+                };
+                let icon = CreateIconIndirect(&icon_info).unwrap_or_default();
+                let _ = DeleteObject(hcolor);
+                let _ = DeleteObject(hmask);
+                return icon;
+            }
+        }
+    }
+    HICON::default()
+}
+
+/// Creates a crisp native Win32 HICON for the Windows system tray.
+pub fn create_tray_hicon() -> HICON {
+    load_app_hicon(32)
 }
 
 pub fn add_tray_icon(hwnd: HWND, icon: HICON) {
@@ -292,25 +306,9 @@ pub struct TaskbarFrameResult {
     pub tray_chevron_rect: Rect,
 }
 
-/// Draws WinDock's crisp signature emblem inside a compact tray badge!
+/// Draws WinDock's signature obsidian Liquid Glass badge with W + Dock pill bar.
 fn draw_windock_tray_badge(gpu: &GpuCore, surf: &WindowSurface, r: Rect, accent: Rgba, hovered: bool) {
-    fill_rrect(surf, r, 6.5, Rgba::from_u8(14, 14, 18, 255));
-    stroke_rrect(
-        surf,
-        r,
-        6.5,
-        if hovered { accent.with_alpha(0.95) } else { accent.with_alpha(0.55) },
-        if hovered { 1.2 } else { 0.9 },
-    );
-    // Mini white notch pill at top + lilac/green indicator dots
-    let nw = r.w * 0.64;
-    let nh = (r.h * 0.34).max(6.0);
-    let nx = r.x + (r.w - nw) * 0.5;
-    let ny = r.y + 2.5;
-    fill_rrect(surf, Rect::new(nx, ny, nw, nh), nh * 0.45, Rgba::from_u8(244, 244, 248, 255));
-    fill_circle(surf, nx + nw * 0.34, ny + nh * 0.5, 1.5, accent);
-    fill_circle(surf, nx + nw * 0.68, ny + nh * 0.5, 1.5, COLOR_GREEN);
-    let _ = gpu;
+    draw_windock_logo_badge(gpu, surf, r, accent, hovered);
 }
 
 pub fn render_taskbar_frame(

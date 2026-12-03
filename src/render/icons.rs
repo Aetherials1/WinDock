@@ -148,9 +148,20 @@ pub fn draw_icon(
     };
 
     match icon {
-        Icon::NotchLogo => {
-            // Crisp WinDock "W" monogram
-            poly(&[(4.5, 6.5), (7.8, 17.5), (12.0, 9.5), (16.2, 17.5), (19.5, 6.5)], false, false);
+        Icon::NotchLogo => unsafe {
+            // WinDock "W" monogram + compact dock pill bar underneath
+            poly(&[(4.2, 5.2), (8.0, 14.8), (12.0, 7.6), (16.0, 14.8), (19.8, 5.2)], false, false);
+            let pill = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: ox + 6.8 * s,
+                    top: oy + 17.8 * s,
+                    right: ox + 17.2 * s,
+                    bottom: oy + 20.6 * s,
+                },
+                radiusX: 1.4 * s,
+                radiusY: 1.4 * s,
+            };
+            surf.d2d_ctx.FillRoundedRectangle(&pill, brush);
         }
         Icon::Sliders => {
             line(3.0, 6.0, 21.0, 6.0);
@@ -543,5 +554,97 @@ pub fn draw_icon(
             line(12.0, 9.5, 12.0, 13.5);
             line(12.0, 13.5, 15.0, 15.2);
         }
+    }
+}
+
+/// Renders WinDock's unified Liquid Glass brand badge: obsidian squircle with violet aurora,
+/// top specular rim, pure-white sculptural "W" monogram, and glowing accent Dock pill bar.
+pub fn draw_windock_logo_badge(
+    gpu: &GpuCore,
+    surf: &WindowSurface,
+    r: Rect,
+    accent: Rgba,
+    hovered: bool,
+) {
+    let min_dim = r.w.min(r.h);
+    let corner = (min_dim * 0.25).clamp(4.0, 14.0);
+    let bg = Rgba::from_u8(13, 12, 20, 255);
+    let border = if hovered { accent.with_alpha(0.95) } else { accent.with_alpha(0.62) };
+
+    unsafe {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.x,
+                top: r.y,
+                right: r.x + r.w,
+                bottom: r.y + r.h,
+            },
+            radiusX: corner,
+            radiusY: corner,
+        };
+        let bg_brush = surf.set_color(bg.d2d());
+        surf.d2d_ctx.FillRoundedRectangle(&rr, bg_brush);
+
+        // Subtle radial aurora tint near upper center
+        let glow_el = D2D1_ELLIPSE {
+            point: D2D_POINT_2F {
+                x: r.x + r.w * 0.5,
+                y: r.y + r.h * 0.30,
+            },
+            radiusX: r.w * 0.42,
+            radiusY: r.h * 0.34,
+        };
+        let glow_brush = surf.set_color(accent.with_alpha(if hovered { 0.24 } else { 0.16 }).d2d());
+        surf.d2d_ctx.FillEllipse(&glow_el, glow_brush);
+
+        let border_brush = surf.set_color(border.d2d());
+        surf.d2d_ctx.DrawRoundedRectangle(&rr, border_brush, if hovered { 1.35 } else { 1.0 }, None);
+
+        // Crisp white geometric "W" monogram
+        let ox = r.x;
+        let oy = r.y;
+        let sw = (min_dim * 0.105).clamp(1.5, 4.4);
+        let pts = [
+            D2D_POINT_2F { x: ox + r.w * 0.24, y: oy + r.h * 0.28 },
+            D2D_POINT_2F { x: ox + r.w * 0.365, y: oy + r.h * 0.61 },
+            D2D_POINT_2F { x: ox + r.w * 0.50, y: oy + r.h * 0.365 },
+            D2D_POINT_2F { x: ox + r.w * 0.635, y: oy + r.h * 0.61 },
+            D2D_POINT_2F { x: ox + r.w * 0.76, y: oy + r.h * 0.28 },
+        ];
+        if let (Ok(geo), w_brush) = (gpu.d2d_factory.CreatePathGeometry(), surf.set_color(Rgba::from_u8(248, 246, 255, 255).d2d())) {
+            if let Ok(sink) = geo.Open() {
+                sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                for &pt in &pts[1..] {
+                    sink.AddLine(pt);
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                let _ = sink.Close();
+                surf.d2d_ctx.DrawGeometry(&geo, w_brush, sw, &gpu.round_stroke);
+            }
+        }
+
+        // Luminous Dock pill bar underneath the "W"
+        let pill_w = r.w * 0.44;
+        let pill_h = (r.h * 0.105).clamp(1.8, 4.6);
+        let pill_x = r.x + (r.w - pill_w) * 0.5;
+        let pill_y = r.y + r.h * 0.74;
+        let pill_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: pill_x,
+                top: pill_y,
+                right: pill_x + pill_w,
+                bottom: pill_y + pill_h,
+            },
+            radiusX: pill_h * 0.5,
+            radiusY: pill_h * 0.5,
+        };
+        let dock_col = Rgba::from_u8(
+            ((accent.r as u16 + 215) / 2).min(255) as u8,
+            ((accent.g as u16 + 185) / 2).min(255) as u8,
+            255,
+            255,
+        );
+        let dock_brush = surf.set_color(dock_col.d2d());
+        surf.d2d_ctx.FillRoundedRectangle(&pill_rr, dock_brush);
     }
 }

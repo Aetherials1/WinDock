@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/logo/windock-128.png" width="96" height="96" alt="WinDock Logo" />
+
 # WinDock
 
 **Native Liquid Glass Dynamic Island, Custom Taskbar, 3D Window Switcher, Desktop Widgets, and AI Vision Assistant for Windows.**
