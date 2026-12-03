@@ -1,0 +1,31 @@
+# Build artifacts
+/target/
+/dist/
+*.pdb
+*.exe
+*.dll
+
+# Local runtime / user data (never commit settings, keys, or logs)
+settings.json
+clipboard.json
+*.log
+*.bak
+*.old
+SHA256SUMS.txt
+
+# Audit & temporary captures
+audit_out/
+audit_*/
+scratch/
+
+# Secrets & environment files
+.env
+.env.*
+*.key
+*.pem
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,38 @@
+name: Bug Report
+description: Report a crash, visual glitch, or unexpected behavior in WinDock.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue. Please fill out the details below so it can be reproduced quickly.
+  - type: input
+    id: version
+    attributes:
+      label: WinDock Version
+      description: Found in Settings -> About (for example v1.0.0).
+      placeholder: "v1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version & Display Scaling
+      description: Include Windows 10/11 build and DPI scaling if UI-related.
+      placeholder: "Windows 11 24H2, 125% scaling"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and how to reproduce it.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Crash Log (if applicable)
+      description: Check `%LOCALAPPDATA%\WinDock\crash.log` if the app exited unexpectedly. Remove any sensitive text before pasting.
+      render: text
