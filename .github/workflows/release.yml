@@ -34,14 +34,16 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          $ErrorActionPreference = "Continue"
           $tag = "${{ steps.meta.outputs.tag }}"
-          $exists = gh release view $tag --json assets --jq '.assets[].name' 2>$null
+          $exists = & gh release view $tag --repo "${{ github.repository }}" --json assets --jq '.assets[].name' 2>$null
           if ($LASTEXITCODE -eq 0 -and ($exists -contains "windock.exe") -and ($exists -contains "SHA256SUMS.txt")) {
             Write-Host "Release $tag already has windock.exe and SHA256SUMS.txt attached; skipping CI rebuild."
-            echo "skip=true" >> $env:GITHUB_OUTPUT
+            "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           } else {
-            echo "skip=false" >> $env:GITHUB_OUTPUT
+            "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
 
       - name: Checkout repository
