@@ -1,10 +1,10 @@
-use crate::core::config::{IslandShape, PetKind, PillVisualizer, ProgressBarStyle};
+use crate::core::config::{IslandShape, PetKind, PillVisualizer};
 use crate::core::theme::Rgba;
 use crate::render::dcomp::{GpuCore, WindowSurface};
 use windows::core::HSTRING;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1PathGeometry, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -254,6 +254,60 @@ pub fn draw_text_right(surf: &mut WindowSurface, gpu: &GpuCore, text: &str, rect
     draw_text(surf, gpu, text, rect, fam, size, weight, color, DWRITE_TEXT_ALIGNMENT_TRAILING);
 }
 
+pub fn measure_text_width(
+    surf: &mut WindowSurface,
+    gpu: &GpuCore,
+    text: &str,
+    family: &str,
+    size: f32,
+    weight: i32,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let fmt = surf
+        .text_format(gpu, family, size, weight, DWRITE_TEXT_ALIGNMENT_LEADING, true)
+        .clone();
+    gpu.measure_text_width(text, &fmt)
+}
+
+/// Draws left-aligned text clipped strictly to `clip_rect` (used for subpixel karaoke word sweep).
+pub fn draw_text_clipped_left(
+    surf: &mut WindowSurface,
+    gpu: &GpuCore,
+    text: &str,
+    rect: Rect,
+    clip_rect: Rect,
+    family: &str,
+    size: f32,
+    weight: i32,
+    color: Rgba,
+) {
+    if text.is_empty() || clip_rect.w <= 0.25 || clip_rect.h <= 0.25 {
+        return;
+    }
+    let wide = HSTRING::from(text);
+    let fmt = surf
+        .text_format(gpu, family, size, weight, DWRITE_TEXT_ALIGNMENT_LEADING, true)
+        .clone();
+    unsafe {
+        surf.d2d_ctx.PushAxisAlignedClip(
+            &clip_rect.d2d(),
+            windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+        let brush = surf.set_color(color.d2d());
+        surf.d2d_ctx.DrawText(
+            wide.as_wide(),
+            &fmt,
+            &rect.d2d(),
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+        );
+        surf.d2d_ctx.PopAxisAlignedClip();
+    }
+}
+
 /// Multi-line wrapped DirectWrite text (used for Settings descriptions, notice bodies, agent transcripts)
 pub fn draw_text_wrap(
     surf: &mut WindowSurface,
@@ -439,10 +493,12 @@ pub fn build_side_notch_geometry(
 }
 
 /// Renders WinDock's compact pill visualizer (Bars or Pixels)
+#[allow(clippy::too_many_arguments)]
 pub fn draw_pill_visualizer(
     surf: &WindowSurface,
     r: Rect,
     style: PillVisualizer,
+    smoothed_bars: Option<&[f32; 6]>,
     spectrum: &[f32; 32],
     playing: bool,
     time: f32,
@@ -458,10 +514,13 @@ pub fn draw_pill_visualizer(
     let mid_y = r.y + r.h * 0.5;
 
     for i in 0..count {
-        let raw = spectrum[(i * 4) % 32];
-        let v = if playing {
-            let synth = 0.25 + 0.55 * (time * (3.6 + i as f32 * 0.65) + i as f32 * 0.9).sin().abs();
-            (raw.max(synth)).clamp(0.14, 1.0)
+        let v = if let Some(bars) = smoothed_bars {
+            if playing { bars[i % 6].clamp(0.14, 1.0) } else { 0.16 }
+        } else if playing {
+            let raw = spectrum[(i * 4) % 32];
+            let w1 = 0.5 + 0.5 * (time * (3.1 + i as f32 * 0.55) + i as f32 * 1.15).sin();
+            let w2 = 0.5 + 0.5 * (time * (5.2 - i as f32 * 0.35) + i as f32 * 2.3).sin();
+            (0.24 + 0.44 * w1 + 0.22 * w2).max(raw).clamp(0.14, 1.0)
         } else {
             0.16
         };
@@ -486,149 +545,65 @@ pub fn draw_pill_visualizer(
     }
 }
 
-/// Renders all 6 WinDock Music Card Progress Bar styles verbatim:
-/// Wave, Pixels, Comet, SongShape, Simple, Hearts
+/// Renders WinDock's default straight audio playback progress bar with tactile hover/drag feedback
+/// and a floating timestamp preview tooltip when hovering or scrubbing.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_progress_bar(
     gpu: &GpuCore,
-    surf: &WindowSurface,
+    surf: &mut WindowSurface,
     r: Rect,
-    style: ProgressBarStyle,
     progress: f32,
-    playing: bool,
-    time: f32,
-    spectrum: &[f32; 32],
     accent: Rgba,
-    album_col: Rgba,
     track_bg: Rgba,
+    hover_anim: f32,
+    is_dragging: bool,
+    hover_ratio: Option<f32>,
+    duration_sec: f64,
+    font: &str,
+    is_light: bool,
 ) {
     let prog = progress.clamp(0.0, 1.0);
     let prog_x = r.x + r.w * prog;
     let mid_y = r.y + r.h * 0.5;
+    let ha = hover_anim.clamp(0.0, 1.0);
+    let thumb_col = if is_light { Rgba::hex(0x111114) } else { Rgba::rgb(255, 255, 255) };
 
-    match style {
-        ProgressBarStyle::Simple => {
-            fill_rrect(surf, Rect::new(r.x, mid_y - 2.5, r.w, 5.0), 2.5, track_bg);
-            fill_rrect(surf, Rect::new(r.x, mid_y - 2.5, (r.w * prog).max(5.0), 5.0), 2.5, accent);
-            fill_circle(surf, prog_x, mid_y, 5.0, Rgba::rgb(255, 255, 255));
+    let bh = 4.5 + ha * 2.0;
+    fill_rrect(surf, Rect::new(r.x, mid_y - bh * 0.5, r.w, bh), bh * 0.5, track_bg);
+    let fw = (r.w * prog).max(bh);
+    fill_rrect(
+        surf,
+        Rect::new(r.x, mid_y - (bh + 3.0) * 0.5, fw, bh + 3.0),
+        (bh + 3.0) * 0.5,
+        accent.with_alpha(0.20),
+    );
+    fill_rrect(surf, Rect::new(r.x, mid_y - bh * 0.5, fw, bh), bh * 0.5, accent);
+    let tr = if is_dragging { 7.2 } else { 4.4 + ha * 2.2 };
+    if ha > 0.05 || is_dragging {
+        fill_circle(surf, prog_x, mid_y, tr + 3.0, accent.with_alpha(0.28 * ha.max(0.6)));
+    }
+    fill_circle(surf, prog_x, mid_y, tr, thumb_col);
+
+    // Subtle hover marker + crisp floating timestamp tooltip pill while hovering or dragging
+    let tip_ratio = if is_dragging { Some(prog) } else { hover_ratio };
+    if let Some(tr) = tip_ratio {
+        let trc = tr.clamp(0.0, 1.0);
+        let hx = r.x + r.w * trc;
+        if !is_dragging {
+            fill_rrect(surf, Rect::new(hx - 1.0, mid_y - 6.0, 2.0, 12.0), 1.0, thumb_col.with_alpha(0.42));
         }
-        ProgressBarStyle::Wave => {
-            // Single continuous GPU-antialiased Direct2D spline path -> razor-smooth 60 FPS wave!
-            let span = (prog_x - r.x - 2.5).max(0.0);
-            if span > 1.5 {
-                let energy: f32 = spectrum.iter().take(12).sum::<f32>() / 12.0;
-                let base_amp = if playing { 3.2 + energy * 2.0 } else { 0.0 };
-                let steps = ((span * 0.65).round() as usize).clamp(24, 180);
-                unsafe {
-                    if let Ok(geo) = gpu.d2d_factory.CreatePathGeometry() {
-                        if let Ok(sink) = geo.Open() {
-                            for i in 0..=steps {
-                                let t = i as f32 / steps as f32;
-                                let x = r.x + span * t;
-                                let taper = (t * std::f32::consts::PI).sin().max(0.0).powf(0.35);
-                                let y = mid_y + (x * 0.145 - time * 4.8).sin() * base_amp * taper;
-                                let pt = D2D_POINT_2F { x, y };
-                                if i == 0 {
-                                    sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
-                                } else {
-                                    sink.AddLine(pt);
-                                }
-                            }
-                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                            if sink.Close().is_ok() {
-                                surf.d2d_ctx.DrawGeometry(&geo, surf.set_color(accent.d2d()), 2.7, None);
-                            }
-                        }
-                    }
-                }
-            }
-            // Clean muted right track
-            let rem_x = (prog_x + 5.0).min(r.x + r.w);
-            if r.x + r.w - rem_x > 2.0 {
-                fill_rrect(surf, Rect::new(rem_x, mid_y - 1.5, r.x + r.w - rem_x, 3.0), 1.5, track_bg);
-            }
-            // Exact WinDock vertical pill thumb (white on dark themes, dark obsidian on light themes!)
-            let thumb_col = if track_bg.r + track_bg.g + track_bg.b < 0.8 {
-                Rgba::hex(0x111114)
-            } else {
-                Rgba::rgb(255, 255, 255)
-            };
-            fill_rrect(surf, Rect::new(prog_x - 1.75, mid_y - 7.5, 3.5, 15.0), 1.75, thumb_col);
-        }
-        ProgressBarStyle::Pixels => {
-            let cols = 30;
-            let rows = 5;
-            let gx = 2.5;
-            let gy = 1.8;
-            let cw = (r.w - gx * (cols - 1) as f32) / cols as f32;
-            let ch = (r.h - gy * (rows - 1) as f32) / rows as f32;
-            for c in 0..cols {
-                let x = r.x + c as f32 * (cw + gx);
-                let passed = x <= prog_x;
-                let e = if playing {
-                    0.35 + 0.65 * (time * 4.5 + c as f32 * 0.4).sin().abs().max(spectrum[c % 32])
-                } else {
-                    0.35
-                };
-                let lit = ((e * rows as f32).round() as usize).clamp(1, rows);
-                for row in 0..lit {
-                    let y = r.y + r.h - (row + 1) as f32 * ch - row as f32 * gy;
-                    let col = if passed {
-                        if row >= rows - 1 { album_col } else { accent }
-                    } else {
-                        track_bg
-                    };
-                    fill_rrect(surf, Rect::new(x, y, cw, ch), 1.0, col);
-                }
-            }
-        }
-        ProgressBarStyle::Comet => {
-            fill_rrect(surf, Rect::new(r.x, mid_y - 2.0, r.w, 4.0), 2.0, track_bg);
-            fill_rrect(surf, Rect::new(r.x, mid_y - 2.0, (r.w * prog).max(4.0), 4.0), 2.0, accent.with_alpha(0.45));
-            let tail = (r.w * prog).min(80.0);
-            fill_rrect(surf, Rect::new(prog_x - tail, mid_y - 2.5, tail, 5.0), 2.5, accent);
-            // Glowing head + shed sparks
-            fill_circle(surf, prog_x, mid_y, 7.0, accent.with_alpha(0.32));
-            fill_circle(surf, prog_x, mid_y, 4.0, Rgba::rgb(255, 255, 255));
-            if playing {
-                for s in 0..5 {
-                    let age = (time * 2.4 + s as f32 * 0.2).fract();
-                    let sx = prog_x - age * 42.0;
-                    let sy = mid_y + (s as f32 * 2.5 + time * 8.0).sin() * (age * 7.5);
-                    fill_circle(surf, sx, sy, 1.8 * (1.0 - age), album_col.with_alpha(1.0 - age));
-                }
-            }
-        }
-        ProgressBarStyle::SongShape => {
-            let bars = 44;
-            let gap = 2.0;
-            let bw = (r.w - gap * (bars - 1) as f32) / bars as f32;
-            for i in 0..bars {
-                let x = r.x + i as f32 * (bw + gap);
-                let passed = x <= prog_x;
-                let env = 0.30 + 0.40 * (i as f32 * 0.41).sin().abs() + 0.30 * (i as f32 * 0.19).cos().abs();
-                let beat = if passed && playing { 0.8 + spectrum[i % 32] * 0.35 } else { 0.85 };
-                let bh = (env * beat * r.h).clamp(4.0, r.h);
-                fill_rrect(surf, Rect::new(x, mid_y - bh * 0.5, bw, bh), bw * 0.5, if passed { accent } else { track_bg });
-            }
-        }
-        ProgressBarStyle::Hearts => {
-            let count = 14;
-            let step = r.w / count as f32;
-            for i in 0..count {
-                let cx = r.x + (i as f32 + 0.5) * step;
-                let passed = cx <= prog_x;
-                let dy = if passed && playing { (time * 5.0 + i as f32 * 0.7).sin() * 2.5 } else { 0.0 };
-                let col = if passed {
-                    if i % 2 == 0 { Rgba::hex(0xff375f) } else { accent }
-                } else {
-                    track_bg
-                };
-                // Crisp pixel-heart cluster
-                fill_circle(surf, cx - 2.3, mid_y - 1.5 + dy, 2.6, col);
-                fill_circle(surf, cx + 2.3, mid_y - 1.5 + dy, 2.6, col);
-                fill_rrect(surf, Rect::new(cx - 2.4, mid_y - 0.5 + dy, 4.8, 4.4), 1.6, col);
-            }
-        }
+        let sec = (trc as f64 * duration_sec.max(1.0)).round() as u32;
+        let tip = format!("{}:{:02}", sec / 60, sec % 60);
+        let pill_w = 42.0;
+        let pill_h = 18.0;
+        let px = (hx - pill_w * 0.5).clamp(r.x, (r.x + r.w - pill_w).max(r.x));
+        let py = r.y - pill_h - 3.0;
+        let pill_r = Rect::new(px, py, pill_w, pill_h);
+        let tip_bg = if is_light { Rgba::from_u8(24, 24, 30, 238) } else { Rgba::from_u8(16, 16, 22, 238) };
+        fill_rrect(surf, pill_r, 6.0, tip_bg);
+        stroke_rrect(surf, pill_r, 6.0, accent.with_alpha(0.65), 1.0);
+        draw_text_center(surf, gpu, &tip, pill_r, "GeistMono", 9.6, 650, Rgba::rgb(255, 255, 255));
+        let _ = font;
     }
 }
 

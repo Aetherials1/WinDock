@@ -1,7 +1,7 @@
 use crate::core::config::{
     AccentKind, AltTabStyle, AnimationSpeed, AppRuleBehaviour, DayClockStyle,
     IdleFaceKind, IslandPosition, IslandShape, MotionMode, PetKind, PillVisualizer,
-    ProgressBarStyle, StripBackground, SurfaceLook, WidgetKind, HOTKEY_ACTIONS,
+    StripBackground, SurfaceLook, WidgetKind, HOTKEY_ACTIONS,
 };
 use crate::core::state::{AppState, HudKind, UpdateStatus};
 use crate::core::theme::{accent_color, resolve_palette, COLOR_GREEN, Rgba};
@@ -257,7 +257,6 @@ pub enum SettingsAction {
     SetMotion(MotionMode),
     SetVisualizer(PillVisualizer),
     SetMusicAlbumBg(bool),
-    SetProgress(ProgressBarStyle),
 
     // Island
     SetPosition(IslandPosition),
@@ -425,7 +424,6 @@ const SEARCH_INDEX: &[(&str, &str, SettingsPage)] = &[
     ("Motion", "Fluid 120Hz, Balanced, Battery saver.", SettingsPage::Appearance),
     ("Visualizer", "Bars or Pixels beside album art.", SettingsPage::Appearance),
     ("Music card", "Album colours ambient streaks or Plain.", SettingsPage::Appearance),
-    ("Progress bar", "Wave, Pixels, Comet, Song shape, Simple, Hearts.", SettingsPage::Appearance),
     ("Position", "Left, Center, Right, Left side, Right side.", SettingsPage::Island),
     ("Monitor", "Main display or every screen.", SettingsPage::Island),
     ("Edge margin", "Distance from the side along the top.", SettingsPage::Island),
@@ -1356,16 +1354,6 @@ fn render_page_appearance(ctx: &mut PageDrawCtx, st: &AppState) {
             ("Plain", !st.settings.music_album_bg, SettingsAction::SetMusicAlbumBg(false)),
         ],
     );
-
-    // 6 Progress bar styles
-    draw_text_left(ctx.surf, ctx.gpu, "Progress bar", Rect::new(ctx.x, *ctx.y, ctx.w, 20.0), ctx.font, 13.5, 600, ctx.c.t_pri);
-    *ctx.y += 24.0;
-    let pw = (ctx.w - 5.0 * 6.0) / 6.0;
-    for (i, &ps) in ProgressBarStyle::ALL.iter().enumerate() {
-        let r = Rect::new(ctx.x + i as f32 * (pw + 6.0), *ctx.y, pw, 30.0);
-        ctx.pill_button(r, ps.label(), st.settings.progress_bar == ps, SettingsAction::SetProgress(ps));
-    }
-    *ctx.y += 42.0;
 }
 
 fn render_page_island(ctx: &mut PageDrawCtx, st: &AppState) {
@@ -1710,7 +1698,7 @@ fn render_page_calls(ctx: &mut PageDrawCtx, st: &AppState) {
     ctx.section("CALLS");
     ctx.toggle_row("Call timer", "While the microphone is open, the island shows how long you have been talking and a mute switch.", st.settings.show_call_activity, SettingsAction::ToggleCallTimer);
     ctx.toggle_row("Microphone HUD", "Show a readout whenever the microphone is muted or unmuted, including by other apps.", st.settings.show_mic_hud, SettingsAction::ToggleMicHud);
-    ctx.toggle_row("Call tab", "A tab for calls: call timer, meeting clock, mute, speaker/microphone and camera mirror preview.", st.settings.call_tab, SettingsAction::ToggleCallTab);
+    ctx.toggle_row("Audio mixer tab", "Audio output & input switchers, live visualizer, and per-app volume mixer.", st.settings.call_tab, SettingsAction::ToggleCallTab);
     ctx.toggle_row("Meeting clock", "In a call that overlaps a calendar event, the pill shows how long the meeting has left.", st.settings.meeting_countdown, SettingsAction::ToggleMeetingClock);
 }
 

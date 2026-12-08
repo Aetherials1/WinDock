@@ -51,8 +51,8 @@ fn split_safe_http_url(url: &str) -> Option<(bool, String, u16, String)> {
     Some((https, host, port, path))
 }
 
-/// Zero-dependency native Windows TLS/HTTP GET via WinHTTP (uses OS root certs, proxy & bounded timeouts!)
-pub fn http_get(host: &str, port: u16, path: &str, https: bool) -> Option<String> {
+/// Zero-dependency native Windows TLS/HTTP GET returning raw bytes via WinHTTP
+pub fn http_get_bytes(host: &str, port: u16, path: &str, https: bool) -> Option<Vec<u8>> {
     if host.is_empty() || host.chars().any(|c| c.is_control() || c == ' ') {
         return None;
     }
@@ -113,9 +113,14 @@ pub fn http_get(host: &str, port: u16, path: &str, https: bool) -> Option<String
         if body.is_empty() {
             None
         } else {
-            String::from_utf8(body).ok()
+            Some(body)
         }
     }
+}
+
+/// Zero-dependency native Windows TLS/HTTP GET via WinHTTP (uses OS root certs, proxy & bounded timeouts!)
+pub fn http_get(host: &str, port: u16, path: &str, https: bool) -> Option<String> {
+    http_get_bytes(host, port, path, https).and_then(|b| String::from_utf8(b).ok())
 }
 
 pub fn http_get_url(url: &str) -> Option<String> {

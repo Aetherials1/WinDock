@@ -5,7 +5,9 @@ use crate::core::config::{
     CardPanel, IdleFaceKind, IslandPosition, IslandShape, StripBackground, WidgetKind,
 };
 use crate::core::spring::IslandSprings;
-use crate::core::state::{AgentStatus, AppState, ClipKind, HudKind, IslandMode, now_epoch};
+use crate::core::state::{
+    AgentStatus, AppState, AudioDropdown, ClipKind, HudKind, IslandMode, now_epoch,
+};
 use crate::core::theme::{
     resolve_palette, ThemePalette, COLOR_AMBER, COLOR_BLUE, COLOR_CLAUDE, COLOR_GREEN, COLOR_RED,
     COLOR_YELLOW, Rgba,
@@ -15,11 +17,13 @@ use crate::integrations::servers::agent_brand_color;
 use crate::render::canvas::{
     build_notch_geometry, build_side_notch_geometry, draw_line, draw_pill_visualizer,
     draw_pixel_pet, draw_progress_bar, draw_qr_code, draw_rounded_bitmap, draw_text_center,
-    draw_text_left, draw_text_right, draw_text_wrap, fill_circle, fill_rrect, stroke_rrect, Rect,
+    draw_text_clipped_left, draw_text_left, draw_text_right, draw_text_wrap, fill_circle,
+    fill_rrect, measure_text_width, stroke_rrect, Rect,
 };
 use crate::render::dcomp::{GpuCore, WindowSurface};
 use crate::render::glass_shader::{GlassUniforms, LiquidGlassPipeline};
 use crate::render::icons::{draw_icon, Icon};
+use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
 
 pub const OVERLAY_W: u32 = 760;
 pub const OVERLAY_H: u32 = 440;
@@ -28,6 +32,7 @@ pub const OVERLAY_H: u32 = 440;
 #[derive(Debug, Clone)]
 pub enum UiAction {
     Expand,
+    OpenTab(CardPanel),
     SelectTab(CardPanel),
     OpenSettings,
     MediaPrev,
@@ -35,12 +40,10 @@ pub enum UiAction {
     MediaNext,
     MediaSeek(f32),
     DragSeek(Rect),
-    CycleProgressStyle,
     CyclePillVis,
-    ToggleLyrics,
-    ToggleAlbumBg,
     OpenShelfFile(usize),
     RevealShelfFile(usize),
+    RemoveShelfFile(usize),
     ClearShelf,
     CopyClip(usize),
     CopySnippet(usize),
@@ -70,6 +73,15 @@ pub enum UiAction {
     ToggleMute,
     ToggleMicMute,
     CycleAudioOutput,
+    CycleAudioInput,
+    ToggleAudioDropdown(AudioDropdown),
+    SelectAudioOutput(String),
+    SelectAudioInput(String),
+    CloseAudioDropdown,
+    DragAppVolume(String, Rect),
+    SetAppVolume(String, f32),
+    ToggleAppMute(String),
+    ScrollAudioSessions(i32),
     ToggleShape,
     ToggleGameStrip,
     ToggleTaskbar,
@@ -80,6 +92,7 @@ pub enum UiAction {
     LaunchSlot(usize),
     ClearNotices,
     DeleteNotice(usize),
+    MarkAllNoticesRead,
     ScrollNotices(i32),
     OpenNotice(usize),
     FocusAgent(usize),
@@ -110,6 +123,9 @@ pub enum UiAction {
     TogglePhoneClipShare,
     RegeneratePhonePin,
     RevokePhone(usize),
+    ApprovePhonePair(String),
+    DenyPhonePair(String),
+    CopyPhoneUrl,
     DismissHud,
     SnoozeReminder,
     PetClick,
@@ -121,6 +137,16 @@ pub struct FrameHits {
     pub island_rect: Rect,
     pub flare: f32,
     pub actions: Vec<(Rect, UiAction)>,
+}
+
+fn media_lyrics_extra_h(st: &AppState) -> f32 {
+    if st.settings.show_lyrics
+        && (st.media.lyrics_loading || !st.media.synced_lyrics.is_empty() || st.media.active)
+    {
+        64.0
+    } else {
+        0.0
+    }
 }
 
 /// Computes exact target dimensions matching real WinDock (`store_01`..`store_10`),
@@ -172,16 +198,14 @@ pub fn compute_target_geometry(st: &AppState) -> (f32, f32, f32, f32, f32) {
             }
             IslandMode::Expanded => {
                 let (bw, bh) = match st.active_tab {
-                    CardPanel::Media => {
-                        let lh = if st.settings.show_lyrics && !st.media.lyrics_line.is_empty() { 26.0 } else { 0.0 };
-                        (512.0, 196.0 + lh)
-                    }
+                    CardPanel::Media => (524.0, 204.0 + media_lyrics_extra_h(st)),
                     CardPanel::Widgets => (536.0, 226.0),
                     CardPanel::Clipboard => (544.0, 234.0),
                     CardPanel::Shelf => (536.0, 212.0),
                     CardPanel::Agents => (544.0, 268.0),
                     CardPanel::Web => (536.0, if st.web_adding { 248.0 } else { 226.0 }),
                     CardPanel::Notifications => (532.0, 224.0),
+                    CardPanel::Call => (540.0, 268.0),
                     CardPanel::Controls => (532.0, 226.0),
                     _ => (528.0, 222.0),
                 };
@@ -197,10 +221,7 @@ pub fn compute_target_geometry(st: &AppState) -> (f32, f32, f32, f32, f32) {
         IslandMode::Hidden => (120.0, 2.0, 2.0, 0.0, 0.0),
         IslandMode::Expanded => {
             let (bw, bh) = match st.active_tab {
-                CardPanel::Media => {
-                    let lh = if st.settings.show_lyrics && !st.media.lyrics_line.is_empty() { 26.0 } else { 0.0 };
-                    (512.0, 196.0 + lh)
-                }
+                CardPanel::Media => (524.0, 204.0 + media_lyrics_extra_h(st)),
                 CardPanel::Widgets => (536.0, 226.0),
                 CardPanel::Clipboard => (544.0, 234.0),
                 CardPanel::Shelf => (536.0, 212.0),
@@ -208,6 +229,7 @@ pub fn compute_target_geometry(st: &AppState) -> (f32, f32, f32, f32, f32) {
                 CardPanel::Web => (536.0, if st.web_adding { 248.0 } else { 226.0 }),
                 CardPanel::Notifications => (532.0, 224.0),
                 CardPanel::Controls => (532.0, 226.0),
+                CardPanel::Call => (540.0, 268.0),
                 _ => (528.0, 222.0),
             };
             let tour_h = if st.tour_step.is_some() { 42.0 } else { 0.0 };
@@ -229,7 +251,16 @@ pub fn compute_target_geometry(st: &AppState) -> (f32, f32, f32, f32, f32) {
             }
         }
         IslandMode::Compact => {
-            let w = if st.settings.title_in_pill && st.media.is_playing { 312.0 } else { 228.0 };
+            let agent_busy = !st.media.is_playing
+                && (st.ai_assistant.running
+                    || st.agents.iter().any(|a| matches!(a.status, AgentStatus::Working | AgentStatus::Waiting)));
+            let w = if agent_busy {
+                348.0
+            } else if st.settings.title_in_pill && st.media.is_playing {
+                312.0
+            } else {
+                228.0
+            };
             (w * scale, 36.0 * scale, 18.0 * round_k, top_y, base_flare)
         }
         IslandMode::Idle => {
@@ -342,28 +373,60 @@ pub fn render_island_frame(
         surf.d2d_ctx.BeginDraw();
     }
 
-    if !shader_rendered && !use_glass_strip_none {
-        let geo_opt = if (is_left_edge || is_right_edge) && st.settings.shape == IslandShape::Notch {
+    let need_geo = !shader_rendered && !use_glass_strip_none;
+    let need_album_glow = st.settings.music_album_bg && mode == IslandMode::Expanded && st.active_tab == CardPanel::Media;
+    let geo_opt = if need_geo || need_album_glow {
+        if (is_left_edge || is_right_edge) && st.settings.shape == IslandShape::Notch {
             build_side_notch_geometry(gpu, x, y, w, h, r, flare, is_left_edge)
         } else {
             build_notch_geometry(gpu, x, y, w, h, r, flare, st.settings.shape, false)
-        };
-        if let Some(geo) = geo_opt {
+        }
+    } else {
+        None
+    };
+
+    if need_geo {
+        if let Some(ref geo) = geo_opt {
             unsafe {
                 let fill_col = if mode == IslandMode::Slim && st.settings.game_strip_background == StripBackground::Black {
                     Rgba::from_u8(10, 10, 12, 242)
                 } else {
                     pal.surface_bg
                 };
-                surf.d2d_ctx.FillGeometry(&geo, surf.set_color(fill_col.d2d()), None);
-
-                // Subtle album wash ONLY on Music tab when enabled
-                if st.settings.music_album_bg && mode == IslandMode::Expanded && st.active_tab == CardPanel::Media {
-                    surf.d2d_ctx.FillGeometry(&geo, surf.set_color(st.media.album_color.with_alpha(0.11).d2d()), None);
-                }
-
-                surf.d2d_ctx.DrawGeometry(&geo, surf.set_color(pal.rim_stroke.d2d()), 1.0, None);
+                surf.d2d_ctx.FillGeometry(geo, surf.set_color(fill_col.d2d()), None);
+                surf.d2d_ctx.DrawGeometry(geo, surf.set_color(pal.rim_stroke.d2d()), 1.0, None);
             }
+        }
+    }
+
+    // Rich ambient album glow clipped smoothly inside the island shell (works on BOTH Solid & Glass shaders!)
+    if need_album_glow && h > 110.0 && w > 240.0 {
+        unsafe {
+            let ac = st.media.album_color;
+            if let Some(ref geo) = geo_opt {
+                if !shader_rendered {
+                    surf.d2d_ctx.FillGeometry(geo, surf.set_color(ac.with_alpha(0.08).d2d()), None);
+                }
+            }
+            surf.d2d_ctx.PushAxisAlignedClip(
+                &rect.d2d(),
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+            let gx = x + 64.0;
+            let gy = y + 84.0;
+            let el1 = D2D1_ELLIPSE {
+                point: windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: gx, y: gy },
+                radiusX: 190.0,
+                radiusY: 120.0,
+            };
+            surf.d2d_ctx.FillEllipse(&el1, surf.set_color(ac.with_alpha(0.11).d2d()));
+            let el2 = D2D1_ELLIPSE {
+                point: windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: gx, y: gy },
+                radiusX: 98.0,
+                radiusY: 66.0,
+            };
+            surf.d2d_ctx.FillEllipse(&el2, surf.set_color(ac.with_alpha(0.13).d2d()));
+            surf.d2d_ctx.PopAxisAlignedClip();
         }
     }
 
@@ -400,14 +463,14 @@ pub fn render_island_frame(
         }
         IslandMode::Compact => {
             if is_side {
-                draw_vertical_compact(gpu, surf, st, rect, &pal, time_sec, is_left_edge, &mut hits);
+                draw_vertical_compact(gpu, surf, st, springs, rect, &pal, time_sec, is_left_edge, &mut hits);
             } else {
-                draw_compact(gpu, surf, st, rect, &pal, font, time_sec, &mut hits);
+                draw_compact(gpu, surf, st, springs, rect, &pal, font, time_sec, &mut hits);
             }
         }
         IslandMode::Expanded => {
             if h > 120.0 && w > 280.0 {
-                draw_expanded(gpu, surf, st, rect, &pal, font, time_sec, pet_hop, hover_pt, &mut hits);
+                draw_expanded(gpu, surf, st, springs, rect, &pal, font, time_sec, pet_hop, hover_pt, &mut hits);
                 draw_expanded_action_toast(gpu, surf, st, rect, &pal, font);
             }
         }
@@ -585,6 +648,7 @@ fn draw_vertical_compact(
     gpu: &GpuCore,
     surf: &mut WindowSurface,
     st: &AppState,
+    springs: &IslandSprings,
     r: Rect,
     pal: &ThemePalette,
     time_sec: f32,
@@ -604,8 +668,8 @@ fn draw_vertical_compact(
             draw_default_cover_art(surf, art_r, 7.0, st.media.album_color);
         }
 
-        // Smooth 60 FPS vertical progress rail hugging the outer edge of the side notch!
-        let prog = (st.media.smooth_position_sec() / st.media.duration_sec.max(1.0)).clamp(0.0, 1.0) as f32;
+        // Smooth 60-120 FPS vertical progress rail hugging the outer edge of the side notch!
+        let prog = (st.media.effective_position_sec() / st.media.duration_sec.max(1.0)).clamp(0.0, 1.0) as f32;
         let rail_x = if is_left_edge { r.x + r.w - 4.5 } else { r.x + 2.0 };
         let rail_y = art_r.y + art_sz + 14.0;
         let rail_h = (r.h - (art_sz + 82.0)).max(36.0);
@@ -617,6 +681,7 @@ fn draw_vertical_compact(
             surf,
             Rect::new(r.x + (r.w - 24.0) * 0.5, r.y + r.h - 36.0, 24.0, 16.0),
             st.settings.visualizer,
+            Some(&springs.pill_bars),
             &st.media.spectrum,
             true,
             time_sec,
@@ -836,6 +901,7 @@ fn draw_compact(
     gpu: &GpuCore,
     surf: &mut WindowSurface,
     st: &AppState,
+    springs: &IslandSprings,
     r: Rect,
     pal: &ThemePalette,
     font: &str,
@@ -878,14 +944,15 @@ fn draw_compact(
             surf,
             Rect::new(r.x + r.w - 44.0, r.y + (r.h - 15.0) * 0.5, 31.0, 15.0),
             st.settings.visualizer,
+            Some(&springs.pill_bars),
             &st.media.spectrum,
             true,
             time_sec,
             pal.text_primary,
             pal.text_primary.with_alpha(0.75),
         );
-        // Smooth 60 FPS hairline song progress bar along the bottom edge of the compact notch!
-        let prog = (st.media.smooth_position_sec() / st.media.duration_sec.max(1.0)).clamp(0.0, 1.0) as f32;
+        // Smooth 60-120 FPS hairline song progress bar along the bottom edge of the compact notch!
+        let prog = (st.media.effective_position_sec() / st.media.duration_sec.max(1.0)).clamp(0.0, 1.0) as f32;
         let pb_w = (r.w - 36.0).max(20.0);
         let pb_x = r.x + 18.0;
         let pb_y = r.y + r.h - 3.2;
@@ -916,12 +983,56 @@ fn draw_compact(
         draw_text_left(surf, gpu, lbl, Rect::new(r.x + 32.0, r.y, 80.0, r.h), font, 11.2, 600, pal.text_secondary);
         let t = fmt_mmss(st.timer_remaining_secs);
         draw_text_right(surf, gpu, &t, Rect::new(r.x + r.w - 72.0, r.y, 58.0, r.h), "GeistMono", 12.0, 650, pal.text_primary);
+    } else if st.ai_assistant.running {
+        let pulse = 3.5 + (0.5 + 0.5 * (time_sec * 3.8).sin()) * 1.4;
+        fill_circle(surf, r.x + 16.0, r.y + r.h * 0.5, pulse, pal.accent);
+        draw_text_left(surf, gpu, "WinDock AI", Rect::new(r.x + 26.0, r.y, 72.0, r.h), font, 11.0, 650, pal.text_primary);
+        draw_text_left(surf, gpu, &st.ai_assistant.status_line, Rect::new(r.x + 100.0, r.y, (r.w - 114.0).max(40.0), r.h), font, 10.6, 500, pal.text_secondary);
+        hits.actions.push((r, UiAction::OpenTab(CardPanel::Agents)));
+        return;
     } else if let Some(ag) = st.agents.iter().find(|a| matches!(a.status, AgentStatus::Working | AgentStatus::Waiting)) {
         let col = agent_brand_color(&ag.name);
-        let pulse = if ag.status == AgentStatus::Working { 3.5 + (time_sec * 4.0).sin().abs() * 1.2 } else { 4.2 };
+        let is_wait = ag.status == AgentStatus::Waiting;
+        let pulse = if !is_wait { 3.4 + (0.5 + 0.5 * (time_sec * 3.8).sin()) * 1.4 } else { 4.2 };
         fill_circle(surf, r.x + 16.0, r.y + r.h * 0.5, pulse, col);
-        let s = format!("{} · {}", ag.name, ag.detail);
-        draw_text_left(surf, gpu, &s, Rect::new(r.x + 26.0, r.y, r.w - 40.0, r.h), font, 10.8, 550, pal.text_primary);
+
+        let name_w = (measure_text_width(surf, gpu, &ag.name, font, 11.2, 650) + 6.0).clamp(48.0, 86.0);
+        draw_text_left(surf, gpu, &ag.name, Rect::new(r.x + 26.0, r.y, name_w, r.h), font, 11.2, 650, pal.text_primary);
+
+        let badge_w = if is_wait { 46.0 } else { 26.0 };
+        let msg_x = r.x + 26.0 + name_w + 2.0;
+        let msg_w = (r.x + r.w - badge_w - 14.0 - msg_x).max(40.0);
+        let verbose = if !ag.tool_label.is_empty() && !ag.detail.to_ascii_lowercase().starts_with(&ag.tool_label.to_ascii_lowercase()) {
+            format!("{} · {}", ag.tool_label, ag.detail)
+        } else {
+            ag.detail.clone()
+        };
+        let txt_w = measure_text_width(surf, gpu, &verbose, font, 10.6, 500);
+        let scroll_off = if txt_w > msg_w {
+            let overflow = txt_w - msg_w;
+            let phase = (0.5 - 0.5 * (time_sec * 0.85).cos()).clamp(0.0, 1.0);
+            overflow * phase
+        } else {
+            0.0
+        };
+        let clip_r = Rect::new(msg_x, r.y + 4.0, msg_w, r.h - 8.0);
+        let txt_r = Rect::new(msg_x - scroll_off, r.y, txt_w + 12.0, r.h);
+        draw_text_clipped_left(surf, gpu, &verbose, txt_r, clip_r, font, 10.6, 500, pal.text_secondary);
+
+        if is_wait {
+            let wr = Rect::new(r.x + r.w - badge_w - 10.0, r.y + (r.h - 18.0) * 0.5, badge_w, 18.0);
+            fill_rrect(surf, wr, 9.0, COLOR_AMBER.with_alpha(0.22));
+            draw_text_center(surf, gpu, "Reply", wr, font, 9.4, 650, COLOR_AMBER);
+        } else {
+            let bx = r.x + r.w - 30.0;
+            let mid_y = r.y + r.h * 0.5;
+            for bi in 0..3 {
+                let bh = 5.0 + (0.5 + 0.5 * (time_sec * 4.5 + bi as f32 * 1.3).sin()) * 7.0;
+                fill_rrect(surf, Rect::new(bx + bi as f32 * 5.0, mid_y - bh * 0.5, 2.5, bh), 1.25, col);
+            }
+        }
+        hits.actions.push((r, UiAction::OpenTab(CardPanel::Agents)));
+        return;
     }
     hits.actions.push((r, UiAction::Expand));
 }
@@ -1001,12 +1112,32 @@ fn draw_hud(
         draw_icon(gpu, surf, ic, Rect::new(icon_r.x + 6.0, icon_r.y + 6.0, 16.0, 16.0), badge_col, 1.7);
     }
 
-    let text_w = if hud.value.is_some() { r.w - 182.0 } else { r.w - 60.0 };
+    let has_pending_pair = hud.kind == HudKind::DeviceConnected
+        && st.phone_deck.pending_pairs.iter().any(|p| p.status == 0);
+    let text_w = if has_pending_pair {
+        r.w - 174.0
+    } else if hud.value.is_some() {
+        r.w - 182.0
+    } else {
+        r.w - 60.0
+    };
     if hud.subtitle.is_empty() {
         draw_text_left(surf, gpu, &hud.title, Rect::new(r.x + 48.0, r.y, text_w, r.h), font, 12.2, 600, pal.text_primary);
     } else {
         draw_text_left(surf, gpu, &hud.title, Rect::new(r.x + 48.0, r.y + 7.0, text_w, 18.0), font, 11.8, 650, pal.text_primary);
         draw_text_left(surf, gpu, &hud.subtitle, Rect::new(r.x + 48.0, r.y + 24.0, text_w, 16.0), font, 10.2, 450, pal.text_secondary);
+    }
+    if has_pending_pair {
+        if let Some(pend) = st.phone_deck.pending_pairs.iter().find(|p| p.status == 0) {
+            let deny_r = Rect::new(r.x + r.w - 122.0, r.y + (r.h - 26.0) * 0.5, 52.0, 26.0);
+            let allow_r = Rect::new(r.x + r.w - 64.0, r.y + (r.h - 26.0) * 0.5, 54.0, 26.0);
+            fill_rrect(surf, deny_r, 13.0, COLOR_RED.with_alpha(0.20));
+            draw_text_center(surf, gpu, "Deny", deny_r, font, 10.4, 600, COLOR_RED);
+            fill_rrect(surf, allow_r, 13.0, COLOR_GREEN);
+            draw_text_center(surf, gpu, "Allow", allow_r, font, 10.4, 700, Rgba::hex(0x0c0c0e));
+            hits.actions.push((deny_r, UiAction::DenyPhonePair(pend.id.clone())));
+            hits.actions.push((allow_r, UiAction::ApprovePhonePair(pend.id.clone())));
+        }
     }
 
     if let Some(val) = hud.value {
@@ -1050,10 +1181,27 @@ fn panel_icon(p: CardPanel) -> Icon {
     }
 }
 
+pub fn tab_bar_metrics(st: &AppState, rect_x: f32, rect_w: f32) -> (f32, f32, f32) {
+    let tabs = enabled_tabs(st);
+    let slot_w = 27.0;
+    let divider_gap = 12.0;
+    let total_bar_w = tabs.len() as f32 * slot_w + divider_gap + slot_w;
+    let tx = rect_x + (rect_w - total_bar_w) * 0.5;
+    (tx, slot_w, divider_gap)
+}
+
+pub fn active_tab_center_x(st: &AppState, rect_x: f32, rect_w: f32) -> f32 {
+    let tabs = enabled_tabs(st);
+    let (tx, slot_w, _) = tab_bar_metrics(st, rect_x, rect_w);
+    let idx = tabs.iter().position(|p| *p == st.active_tab).unwrap_or(0) as f32;
+    tx + idx * slot_w + slot_w * 0.5
+}
+
 fn draw_expanded(
     gpu: &GpuCore,
     surf: &mut WindowSurface,
     st: &AppState,
+    springs: &IslandSprings,
     r: Rect,
     pal: &ThemePalette,
     font: &str,
@@ -1066,20 +1214,9 @@ fn draw_expanded(
     let bar_y = r.y + 8.0;
     let bar_h = 26.0;
 
-    // 1. EXACT Real WinDock Centered Outline-Icon Tab Bar with active white 3x3 square dot underneath!
-    // Matches store_01, store_02, store_04, store_06, store_07, store_09, store_10, web_01 verbatim!
+    // 1. Centered outline-icon Tab Bar with gliding pill indicator
     let tabs = enabled_tabs(st);
-    let slot_w = 27.0;
-    let divider_gap = 12.0;
-    let total_bar_w = tabs.len() as f32 * slot_w + divider_gap + slot_w;
-    let mut tx = r.x + (r.w - total_bar_w) * 0.5;
-    // Keep clear of top-right Palette button on Music tab
-    if st.active_tab == CardPanel::Media {
-        let max_right = r.x + r.w - 50.0;
-        if tx + total_bar_w > max_right {
-            tx = (max_right - total_bar_w).max(r.x + 14.0);
-        }
-    }
+    let (mut tx, slot_w, divider_gap) = tab_bar_metrics(st, r.x, r.w);
 
     let unread_notices = st.notices.iter().any(|n| n.unread);
     let waiting_agents = st.agents.iter().any(|a| a.status == AgentStatus::Waiting);
@@ -1088,27 +1225,19 @@ fn draw_expanded(
         let slot_r = Rect::new(tx, bar_y, slot_w, bar_h);
         let is_active = panel == st.active_tab;
         let is_hov = hover_pt.map(|(px, py)| slot_r.contains(px, py)).unwrap_or(false);
+        if is_hov && !is_active {
+            fill_rrect(surf, Rect::new(slot_r.x + 2.0, slot_r.y + 1.0, slot_w - 4.0, 20.0), 6.0, pal.text_primary.with_alpha(0.08));
+        }
         let ic_col = if is_active {
             pal.text_primary
         } else if is_hov {
-            pal.text_primary.with_alpha(0.82)
+            pal.text_primary.with_alpha(0.86)
         } else {
             pal.text_primary.with_alpha(0.38)
         };
         let ir = Rect::new(slot_r.x + (slot_w - 15.0) * 0.5, slot_r.y + 3.0, 15.0, 15.0);
         draw_icon(gpu, surf, panel_icon(panel), ir, ic_col, if is_active { 1.75 } else { 1.5 });
 
-        // Crisp 3x3 square dot directly beneath the active icon (signature WinDock indicator!)
-        if is_active {
-            fill_rrect(
-                surf,
-                Rect::new(slot_r.x + (slot_w - 3.0) * 0.5, slot_r.y + 21.5, 3.0, 3.0),
-                0.7,
-                pal.text_primary,
-            );
-        }
-
-        // Subtle live indicator dot on Bell / Agents when attention is needed
         if panel == CardPanel::Notifications && unread_notices && !is_active {
             fill_circle(surf, ir.x + ir.w + 0.5, ir.y + 1.0, 2.2, COLOR_RED);
         } else if panel == CardPanel::Agents && waiting_agents && !is_active {
@@ -1119,14 +1248,27 @@ fn draw_expanded(
         tx += slot_w;
     }
 
+    // Gliding spring-animated active tab pill indicator
+    let fallback_cx = active_tab_center_x(st, r.x, r.w);
+    let dot_cx = if springs.tab_dot_x.value >= 0.0 && springs.tab_dot_x.target >= 0.0 {
+        springs.tab_dot_x.value
+    } else {
+        fallback_cx
+    };
+    fill_rrect(surf, Rect::new(dot_cx - 7.0, bar_y + 21.0, 14.0, 3.0), 1.5, pal.accent.with_alpha(0.35));
+    fill_rrect(surf, Rect::new(dot_cx - 5.5, bar_y + 21.2, 11.0, 2.6), 1.3, pal.text_primary);
+
     // Subtle vertical hairline divider `|`
     let div_x = tx + divider_gap * 0.5;
     draw_line(surf, div_x, bar_y + 5.0, div_x, bar_y + 17.0, pal.text_primary.with_alpha(0.18), 1.0);
     tx += divider_gap;
 
-    // Inline Settings gear icon (exact match to store_01..store_10 - NO box!)
+    // Inline Settings gear icon
     let gear_r = Rect::new(tx, bar_y, slot_w, bar_h);
     let gear_hov = hover_pt.map(|(px, py)| gear_r.contains(px, py)).unwrap_or(false);
+    if gear_hov {
+        fill_rrect(surf, Rect::new(gear_r.x + 2.0, gear_r.y + 1.0, slot_w - 4.0, 20.0), 6.0, pal.text_primary.with_alpha(0.08));
+    }
     draw_icon(
         gpu,
         surf,
@@ -1136,31 +1278,6 @@ fn draw_expanded(
         1.5,
     );
     hits.actions.push((gear_r, UiAction::OpenSettings));
-
-    // Exact Music-tab top-right Palette button (store_01, store_02, web_01!)
-    if st.active_tab == CardPanel::Media {
-        let pal_r = Rect::new(r.x + r.w - 42.0, r.y + 9.0, 26.0, 26.0);
-        let pal_hov = hover_pt.map(|(px, py)| pal_r.contains(px, py)).unwrap_or(false);
-        if st.settings.music_album_bg || pal_hov {
-            fill_rrect(surf, pal_r, 8.5, pal.chip_bg);
-        }
-        stroke_rrect(
-            surf,
-            pal_r,
-            8.5,
-            if st.settings.music_album_bg { pal.text_primary.with_alpha(0.32) } else { pal.text_primary.with_alpha(0.16) },
-            1.0,
-        );
-        draw_icon(
-            gpu,
-            surf,
-            Icon::Palette,
-            Rect::new(pal_r.x + 5.5, pal_r.y + 5.5, 15.0, 15.0),
-            if st.settings.music_album_bg || pal_hov { pal.text_primary } else { pal.text_primary.with_alpha(0.50) },
-            1.5,
-        );
-        hits.actions.push((pal_r, UiAction::ToggleAlbumBg));
-    }
 
     let mut body_y = bar_y + bar_h + 6.0;
 
@@ -1188,22 +1305,35 @@ fn draw_expanded(
     }
 
     let body = Rect::new(r.x + pad, body_y, r.w - pad * 2.0, (r.y + r.h - body_y - 14.0).max(40.0));
+    let slide_x = if springs.tab_slide_x.value.abs() > 0.25 { springs.tab_slide_x.value } else { 0.0 };
+    let anim_body = Rect::new(body.x + slide_x, body.y, body.w, body.h);
+
+    unsafe {
+        surf.d2d_ctx.PushAxisAlignedClip(
+            &body.d2d(),
+            windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+    }
 
     match st.active_tab {
-        CardPanel::Media => draw_tab_media(gpu, surf, st, body, pal, font, time_sec, hover_pt, hits),
-        CardPanel::Shelf => draw_tab_shelf(gpu, surf, st, body, pal, font, hits),
-        CardPanel::Clipboard => draw_tab_clipboard(gpu, surf, st, body, pal, font, hits),
-        CardPanel::Widgets => draw_tab_widgets(gpu, surf, st, body, pal, font, time_sec, pet_hop, hits),
-        CardPanel::Controls => draw_tab_controls(gpu, surf, st, body, pal, font, hits),
-        CardPanel::Launcher => draw_tab_launcher(gpu, surf, st, body, pal, font, hits),
-        CardPanel::Call => draw_tab_call(gpu, surf, st, body, pal, font, hits),
-        CardPanel::Notifications => draw_tab_notices(gpu, surf, st, body, pal, font, hits),
-        CardPanel::Agents => draw_tab_agents(gpu, surf, st, body, pal, font, time_sec, hits),
-        CardPanel::Tiles => draw_tab_tiles(gpu, surf, st, body, pal, font, hits),
-        CardPanel::Phone => draw_tab_phone(gpu, surf, st, body, pal, font, hits),
-        CardPanel::Web => draw_tab_web(gpu, surf, st, body, pal, font, time_sec, hover_pt, hits),
-        CardPanel::Chat => draw_tab_chat(gpu, surf, st, body, pal, font, hits),
-        CardPanel::Deck => draw_tab_deck(gpu, surf, st, body, pal, font, hits),
+        CardPanel::Media => draw_tab_media(gpu, surf, st, springs, anim_body, pal, font, time_sec, hover_pt, hits),
+        CardPanel::Shelf => draw_tab_shelf(gpu, surf, st, anim_body, pal, font, hover_pt, hits),
+        CardPanel::Clipboard => draw_tab_clipboard(gpu, surf, st, anim_body, pal, font, hover_pt, hits),
+        CardPanel::Widgets => draw_tab_widgets(gpu, surf, st, anim_body, pal, font, time_sec, pet_hop, hover_pt, hits),
+        CardPanel::Controls => draw_tab_controls(gpu, surf, st, anim_body, pal, font, hover_pt, hits),
+        CardPanel::Launcher => draw_tab_launcher(gpu, surf, st, anim_body, pal, font, hover_pt, hits),
+        CardPanel::Call => draw_tab_call(gpu, surf, st, springs, anim_body, pal, font, hover_pt, hits),
+        CardPanel::Notifications => draw_tab_notices(gpu, surf, st, anim_body, pal, font, hover_pt, hits),
+        CardPanel::Agents => draw_tab_agents(gpu, surf, st, anim_body, pal, font, time_sec, hover_pt, hits),
+        CardPanel::Tiles => draw_tab_tiles(gpu, surf, st, anim_body, pal, font, hover_pt, hits),
+        CardPanel::Phone => draw_tab_phone(gpu, surf, st, anim_body, pal, font, hover_pt, hits),
+        CardPanel::Web => draw_tab_web(gpu, surf, st, anim_body, pal, font, time_sec, hover_pt, hits),
+        CardPanel::Chat => draw_tab_chat(gpu, surf, st, anim_body, pal, font, hover_pt, hits),
+        CardPanel::Deck => draw_tab_deck(gpu, surf, st, anim_body, pal, font, hover_pt, hits),
+    }
+
+    unsafe {
+        surf.d2d_ctx.PopAxisAlignedClip();
     }
 }
 
@@ -1250,11 +1380,176 @@ fn draw_default_cover_art(surf: &WindowSurface, r: Rect, rad: f32, tint: Rgba) {
     }
 }
 
-/* ==================== 1. MUSIC PANEL (EXACT MATCH TO store_01, store_02, web_01) ==================== */
+fn is_hovered(hover_pt: Option<(f32, f32)>, r: Rect) -> bool {
+    hover_pt.map(|(x, y)| r.contains(x, y)).unwrap_or(false)
+}
+
+/* ==================== 1. MUSIC PANEL (ENHANCED UI, SMOOTH LYRICS, ZERO-JITTER SCRUB) ==================== */
+fn draw_smooth_lyrics_stage(
+    gpu: &GpuCore,
+    surf: &mut WindowSurface,
+    st: &AppState,
+    springs: &IslandSprings,
+    stage: Rect,
+    pal: &ThemePalette,
+    font: &str,
+    eff_pos: f64,
+) {
+    fill_rrect(surf, stage, 12.0, pal.card_bg.with_alpha((pal.card_bg.a as f32 / 255.0 * 0.72).clamp(0.05, 0.55)));
+    stroke_rrect(surf, stage, 12.0, pal.rim_stroke.with_alpha(0.18), 1.0);
+
+    unsafe {
+        surf.d2d_ctx.PushAxisAlignedClip(
+            &Rect::new(stage.x + 4.0, stage.y + 2.0, (stage.w - 8.0).max(4.0), (stage.h - 4.0).max(4.0)).d2d(),
+            windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+    }
+
+    if st.media.lyrics_loading {
+        draw_text_center(surf, gpu, "Finding synced lyrics...", stage, font, 11.4, 500, pal.text_muted);
+        unsafe { surf.d2d_ctx.PopAxisAlignedClip(); }
+        return;
+    }
+
+    if st.media.synced_lyrics.is_empty() {
+        draw_text_center(surf, gpu, "No synced lyrics for this track", stage, font, 11.2, 480, pal.text_muted);
+        unsafe { surf.d2d_ctx.PopAxisAlignedClip(); }
+        return;
+    }
+
+    let active_idx = st.media.active_lyric_index(eff_pos).unwrap_or(0);
+    let scroll_v = springs.lyric_scroll.value;
+    let first = active_idx.saturating_sub(1);
+    let last = (active_idx + 1).min(st.media.synced_lyrics.len().saturating_sub(1));
+
+    for idx in first..=last {
+        let line = &st.media.synced_lyrics[idx];
+        let dy = idx as f32 - scroll_v;
+        let cy = stage.y + stage.h * 0.5 + dy * 18.0;
+        if cy < stage.y - 16.0 || cy > stage.y + stage.h + 16.0 {
+            continue;
+        }
+        let dist = dy.abs();
+
+        if idx != active_idx || dist > 0.65 {
+            let alpha = (0.42 * (1.0 - (dist - 0.25).max(0.0) * 0.72)).clamp(0.0, 0.42);
+            if alpha > 0.03 {
+                let lr = Rect::new(stage.x + 12.0, cy - 7.5, stage.w - 24.0, 15.0);
+                draw_text_center(surf, gpu, &line.text, lr, font, 10.5, 500, pal.text_primary.with_alpha(alpha));
+            }
+            continue;
+        }
+
+        // Active lyric line: true word-synced tracks use smooth left-to-right karaoke sweep;
+        // sentence-synced & plain tracks highlight the entire active sentence cleanly in crisp white!
+        let fs = 13.4;
+        let weight = 650;
+        let line_h = 20.0;
+        let line_y = cy - line_h * 0.5;
+        let total_w = measure_text_width(surf, gpu, &line.text, font, fs, weight).max(4.0);
+        let line_fade = (1.0 - (dist * 0.9)).clamp(0.25, 1.0);
+        let lit_col = if pal.is_light {
+            pal.text_primary.with_alpha(line_fade)
+        } else {
+            Rgba::from_u8(255, 255, 255, (255.0 * line_fade).round() as u8)
+        };
+        let inner_w = (stage.w - 24.0).max(40.0);
+
+        if !line.is_word_synced || line.words.is_empty() {
+            let prog = ((eff_pos - line.start_sec) / (line.end_sec - line.start_sec).max(0.5))
+                .clamp(0.0, 1.0) as f32;
+            let start_x = if total_w <= inner_w {
+                stage.x + (stage.w - total_w) * 0.5
+            } else {
+                let overflow = total_w - inner_w;
+                stage.x + 12.0 - overflow * prog
+            };
+            let full_r = Rect::new(start_x, line_y, total_w + 16.0, line_h);
+            draw_text_left(surf, gpu, &line.text, full_r, font, fs, weight, lit_col);
+            continue;
+        }
+
+        let mut scan = 0usize;
+        let mut sweep_w = total_w;
+        let mut prev_end_byte = 0usize;
+        let mut prev_end_sec = line.start_sec;
+        let wc = line.words.len().max(1);
+
+        for (wi, w) in line.words.iter().enumerate() {
+            let (w_start, w_end) = if let Some(rel) = line.text[scan..].find(&w.text) {
+                let s = scan + rel;
+                let e = s + w.text.len();
+                scan = e;
+                (Some(s), Some(e))
+            } else {
+                (None, None)
+            };
+
+            if eff_pos <= w.start_sec {
+                sweep_w = if wi == 0 {
+                    0.0
+                } else {
+                    let gap_t = ((eff_pos - prev_end_sec) / (w.start_sec - prev_end_sec).max(0.02))
+                        .clamp(0.0, 1.0) as f32;
+                    let w0 = measure_text_width(surf, gpu, &line.text[..prev_end_byte], font, fs, weight);
+                    let w1 = match w_start {
+                        Some(s) => measure_text_width(surf, gpu, &line.text[..s], font, fs, weight),
+                        None => total_w * (wi as f32 / wc as f32),
+                    };
+                    w0 + (w1 - w0) * gap_t
+                };
+                break;
+            } else if eff_pos < w.end_sec {
+                let (w_before, w_after) = match (w_start, w_end) {
+                    (Some(s), Some(e)) => (
+                        measure_text_width(surf, gpu, &line.text[..s], font, fs, weight),
+                        measure_text_width(surf, gpu, &line.text[..e], font, fs, weight),
+                    ),
+                    _ => (
+                        total_w * (wi as f32 / wc as f32),
+                        total_w * ((wi + 1) as f32 / wc as f32),
+                    ),
+                };
+                let raw_t = ((eff_pos - w.start_sec) / (w.end_sec - w.start_sec).max(0.06)).clamp(0.0, 1.0) as f32;
+                sweep_w = w_before + (w_after - w_before) * raw_t;
+                break;
+            } else {
+                if let Some(e) = w_end {
+                    prev_end_byte = e;
+                }
+                prev_end_sec = w.end_sec;
+                sweep_w = total_w;
+            }
+        }
+
+        let start_x = if total_w <= inner_w {
+            stage.x + (stage.w - total_w) * 0.5
+        } else {
+            let min_x = stage.x + stage.w - 12.0 - total_w;
+            let max_x = stage.x + 12.0;
+            (stage.x + stage.w * 0.5 - sweep_w).clamp(min_x, max_x)
+        };
+
+        let dim_col = pal.text_primary.with_alpha(0.32 * line_fade);
+        let full_r = Rect::new(start_x, line_y, total_w + 16.0, line_h);
+        draw_text_left(surf, gpu, &line.text, full_r, font, fs, weight, dim_col);
+        if sweep_w > 0.5 {
+            let clip_w = (sweep_w + 0.8).min(total_w + 4.0);
+            let clip = Rect::new(start_x - 0.5, line_y - 2.0, clip_w, line_h + 4.0);
+            draw_text_clipped_left(surf, gpu, &line.text, full_r, clip, font, fs, weight, lit_col);
+        }
+    }
+
+    unsafe {
+        surf.d2d_ctx.PopAxisAlignedClip();
+    }
+}
+
 fn draw_tab_media(
     gpu: &GpuCore,
     surf: &mut WindowSurface,
     st: &AppState,
+    springs: &IslandSprings,
     b: Rect,
     pal: &ThemePalette,
     font: &str,
@@ -1262,8 +1557,23 @@ fn draw_tab_media(
     hover_pt: Option<(f32, f32)>,
     hits: &mut FrameHits,
 ) {
-    // Left: 76x76 rounded-square album artwork + overlapping 24x24 source badge in bottom-right!
-    let art_r = Rect::new(b.x + 4.0, b.y + 4.0, 76.0, 76.0);
+    // 1. Left: 80x80 album artwork scaled smoothly by `springs.art_scale` + subtle glow + real source badge
+    let slot_sz = 80.0;
+    let art_sc = springs.art_scale.value.clamp(0.88, 1.04);
+    let art_sz = slot_sz * art_sc;
+    let art_off = (slot_sz - art_sz) * 0.5;
+    let art_slot = Rect::new(b.x + 4.0, b.y + 4.0, slot_sz, slot_sz);
+    let art_r = Rect::new(art_slot.x + art_off, art_slot.y + art_off, art_sz, art_sz);
+    let art_hov = is_hovered(hover_pt, art_slot);
+
+    if st.settings.music_album_bg {
+        fill_rrect(
+            surf,
+            Rect::new(art_r.x - 3.0, art_r.y - 3.0, art_r.w + 6.0, art_r.h + 6.0),
+            19.0,
+            st.media.album_color.with_alpha(if art_hov { 0.30 } else { 0.20 }),
+        );
+    }
     if let Some((w, h, ref rgba)) = st.media.thumbnail_rgba {
         if let Some(bmp) = surf.get_or_upload_album_bitmap(w, h, rgba) {
             draw_rounded_bitmap(gpu, surf, &bmp, art_r, 16.0);
@@ -1273,8 +1583,16 @@ fn draw_tab_media(
     } else {
         draw_default_cover_art(surf, art_r, 16.0, st.media.album_color);
     }
+    stroke_rrect(
+        surf,
+        art_r,
+        16.0,
+        if art_hov { pal.text_primary.with_alpha(0.32) } else { pal.text_primary.with_alpha(0.14) },
+        1.0,
+    );
+    hits.actions.push((art_slot, UiAction::MediaPlayPause));
 
-    // Overlapping source-app badge (bottom-right of cover with cutout border - exact store_02!)
+    // Overlapping source-app badge (real cached source app icon or album-tinted note badge)
     let badge_tint = if st.media.album_color.r + st.media.album_color.g + st.media.album_color.b > 0.4 {
         st.media.album_color
     } else {
@@ -1282,118 +1600,199 @@ fn draw_tab_media(
     };
     let badge_r = Rect::new(art_r.x + art_r.w - 17.0, art_r.y + art_r.h - 17.0, 24.0, 24.0);
     fill_rrect(surf, Rect::new(badge_r.x - 2.5, badge_r.y - 2.5, badge_r.w + 5.0, badge_r.h + 5.0), 9.0, pal.surface_bg);
-    fill_rrect(surf, badge_r, 7.0, badge_tint);
-    draw_icon(gpu, surf, Icon::Music, Rect::new(badge_r.x + 5.0, badge_r.y + 5.0, 14.0, 14.0), Rgba::hex(0x0c0c0e), 1.8);
+    let mut drew_src = false;
+    if !st.media.source_app.is_empty() {
+        if let Some(ic_data) = crate::integrations::app_icons::get_cached_app_icon(&st.media.source_app, None) {
+            if let Some(bmp) = surf.get_or_upload_arc_icon(&ic_data) {
+                draw_rounded_bitmap(gpu, surf, &bmp, badge_r, 7.0);
+                drew_src = true;
+            }
+        }
+    }
+    if !drew_src {
+        fill_rrect(surf, badge_r, 7.0, badge_tint);
+        draw_icon(gpu, surf, Icon::Music, Rect::new(badge_r.x + 5.0, badge_r.y + 5.0, 14.0, 14.0), Rgba::hex(0x0c0c0e), 1.8);
+    }
 
-    // Middle: Bold white track title + accent/album-tinted artist name (zero cluttered chips!)
-    let info_x = art_r.x + art_r.w + 18.0;
-    let info_w = (b.w - 236.0).max(110.0);
-    draw_text_left(surf, gpu, &st.media.title, Rect::new(info_x, art_r.y + 14.0, info_w, 26.0), font, 18.5, 700, pal.text_primary);
+    // 2. Middle: Crisp Title + readable artist/source + micro animated equalizer when playing
+    let info_x = art_slot.x + slot_sz + 18.0;
+    let info_w = (b.w - 244.0).max(110.0);
+    draw_text_left(surf, gpu, &st.media.title, Rect::new(info_x, art_slot.y + 12.0, info_w, 25.0), font, 17.8, 700, pal.text_primary);
     let artist_txt = if st.media.artist.is_empty() {
         st.media.source_app.as_str()
     } else {
         st.media.artist.as_str()
     };
     let artist_col = if pal.is_light { pal.accent_text } else { pal.accent };
-    draw_text_left(surf, gpu, artist_txt, Rect::new(info_x, art_r.y + 42.0, info_w, 20.0), font, 13.5, 500, artist_col);
+    draw_text_left(surf, gpu, artist_txt, Rect::new(info_x, art_slot.y + 39.0, info_w, 19.0), font, 13.0, 520, artist_col);
+    if !st.media.source_app.is_empty() {
+        let eq_x = info_x;
+        let eq_y = art_slot.y + 61.0;
+        if st.media.is_playing {
+            draw_pill_visualizer(
+                surf,
+                Rect::new(eq_x, eq_y + 1.0, 16.0, 10.0),
+                crate::core::config::PillVisualizer::Bars,
+                Some(&springs.pill_bars),
+                &st.media.spectrum,
+                true,
+                time_sec,
+                pal.accent,
+                pal.text_secondary,
+            );
+            draw_text_left(surf, gpu, &st.media.source_app, Rect::new(eq_x + 22.0, eq_y - 1.0, info_w - 22.0, 14.0), "GeistMono", 9.4, 500, pal.text_muted);
+        } else {
+            draw_text_left(surf, gpu, &st.media.source_app, Rect::new(eq_x, eq_y - 1.0, info_w, 14.0), "GeistMono", 9.4, 500, pal.text_muted);
+        }
+    }
 
-    // Right: Unboxed crisp transport icons - Rewind ◀◀, large bright Pause ❚❚ / Play ▶, FastForward ▶▶
-    let mid_y = art_r.y + art_r.h * 0.5;
-    let prev_r = Rect::new(b.x + b.w - 124.0, mid_y - 16.0, 32.0, 32.0);
-    let play_r = Rect::new(b.x + b.w - 82.0, mid_y - 19.0, 38.0, 38.0);
-    let next_r = Rect::new(b.x + b.w - 34.0, mid_y - 16.0, 32.0, 32.0);
+    // 3. Right: Tactile circular transport controls (hoverable + luminous Play/Pause center)
+    let mid_y = art_slot.y + slot_sz * 0.5;
+    let prev_r = Rect::new(b.x + b.w - 126.0, mid_y - 17.0, 34.0, 34.0);
+    let play_r = Rect::new(b.x + b.w - 84.0, mid_y - 21.0, 42.0, 42.0);
+    let next_r = Rect::new(b.x + b.w - 34.0, mid_y - 17.0, 34.0, 34.0);
 
-    let prev_hov = hover_pt.map(|(x, y)| prev_r.contains(x, y)).unwrap_or(false);
-    let play_hov = hover_pt.map(|(x, y)| play_r.contains(x, y)).unwrap_or(false);
-    let next_hov = hover_pt.map(|(x, y)| next_r.contains(x, y)).unwrap_or(false);
+    let prev_hov = is_hovered(hover_pt, prev_r);
+    let play_hov = is_hovered(hover_pt, play_r);
+    let next_hov = is_hovered(hover_pt, next_r);
+
+    if prev_hov {
+        fill_circle(surf, prev_r.x + 17.0, prev_r.y + 17.0, 17.0, pal.chip_bg);
+    }
+    if next_hov {
+        fill_circle(surf, next_r.x + 17.0, next_r.y + 17.0, 17.0, pal.chip_bg);
+    }
+    let play_bg = if pal.is_light {
+        Rgba::hex(0x111114).with_alpha(if play_hov { 0.96 } else { 0.88 })
+    } else {
+        Rgba::from_u8(255, 255, 255, if play_hov { 255 } else { 240 })
+    };
+    let play_fg = if pal.is_light { Rgba::rgb(255, 255, 255) } else { Rgba::hex(0x0c0c0e) };
+    fill_circle(surf, play_r.x + 21.0, play_r.y + 21.0, 21.0, play_bg);
 
     draw_icon(
         gpu,
         surf,
         Icon::Rewind,
-        Rect::new(prev_r.x + 5.0, prev_r.y + 5.0, 22.0, 22.0),
-        pal.text_primary.with_alpha(if prev_hov { 0.90 } else { 0.42 }),
-        1.5,
+        Rect::new(prev_r.x + 7.0, prev_r.y + 7.0, 20.0, 20.0),
+        pal.text_primary.with_alpha(if prev_hov { 0.95 } else { 0.56 }),
+        1.55,
     );
     draw_icon(
         gpu,
         surf,
         if st.media.is_playing { Icon::PauseBars } else { Icon::PlaySolid },
-        Rect::new(play_r.x + 4.0, play_r.y + 4.0, 30.0, 30.0),
-        if play_hov { pal.accent_text } else { pal.text_primary },
-        1.6,
+        Rect::new(play_r.x + 10.0, play_r.y + 10.0, 22.0, 22.0),
+        play_fg,
+        1.7,
     );
     draw_icon(
         gpu,
         surf,
         Icon::FastForward,
-        Rect::new(next_r.x + 5.0, next_r.y + 5.0, 22.0, 22.0),
-        pal.text_primary.with_alpha(if next_hov { 0.90 } else { 0.42 }),
-        1.5,
+        Rect::new(next_r.x + 7.0, next_r.y + 7.0, 20.0, 20.0),
+        pal.text_primary.with_alpha(if next_hov { 0.95 } else { 0.56 }),
+        1.55,
     );
     hits.actions.push((prev_r, UiAction::MediaPrev));
     hits.actions.push((play_r, UiAction::MediaPlayPause));
     hits.actions.push((next_r, UiAction::MediaNext));
 
-    // Optional synced lyrics strip (only when enabled & lyric text present)
-    if st.settings.show_lyrics && !st.media.lyrics_line.is_empty() {
-        let lyr_r = Rect::new(b.x + 4.0, art_r.y + art_r.h + 8.0, b.w - 8.0, 20.0);
-        draw_text_center(surf, gpu, &st.media.lyrics_line, lyr_r, font, 11.2, 500, pal.text_secondary);
+    // 4. Optional Gliding Smooth Lyrics Stage
+    let eff_pos = st.media.effective_position_sec();
+    if st.settings.show_lyrics && media_lyrics_extra_h(st) > 1.0 {
+        let stage = Rect::new(b.x + 4.0, art_slot.y + slot_sz + 8.0, b.w - 8.0, 60.0);
+        draw_smooth_lyrics_stage(gpu, surf, st, springs, stage, pal, font, eff_pos);
     }
 
-    // Progress Bar (silky 60 FPS interpolated GPU-antialiased spline wave + vertical pill thumb!)
-    let smooth_pos = st.media.smooth_position_sec();
-    let bar_y = b.y + b.h - 42.0;
-    let bar_r = Rect::new(b.x + 4.0, bar_y, b.w - 8.0, 22.0);
-    let prog = (smooth_pos / st.media.duration_sec.max(1.0)).clamp(0.0, 1.0) as f32;
+    // 5. Upgraded Zero-Jitter Progress Bar with hover/drag tooltip
+    let bar_y = b.y + b.h - 46.0;
+    let bar_r = Rect::new(b.x + 4.0, bar_y, b.w - 8.0, 24.0);
+    let prog = (eff_pos / st.media.duration_sec.max(1.0)).clamp(0.0, 1.0) as f32;
     let wave_col = if pal.is_light { pal.accent_text } else { pal.accent };
+    let is_dragging_seek = st.media.seek_drag_ratio.is_some();
+    let hover_ratio = if !is_dragging_seek {
+        hover_pt.and_then(|(hx, hy)| {
+            if bar_r.contains(hx, hy) {
+                Some(((hx - bar_r.x) / bar_r.w).clamp(0.0, 1.0))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let hover_anim = if is_dragging_seek {
+        1.0
+    } else if hover_ratio.is_some() {
+        springs.scrub_hover.value.max(0.65)
+    } else {
+        springs.scrub_hover.value
+    };
+
     draw_progress_bar(
         gpu,
         surf,
         bar_r,
-        st.settings.progress_bar,
         prog,
-        st.media.is_playing,
-        time_sec,
-        &st.media.spectrum,
         wave_col,
-        st.media.album_color,
         pal.text_primary.with_alpha(0.18),
+        hover_anim,
+        is_dragging_seek,
+        hover_ratio,
+        st.media.duration_sec,
+        font,
+        pal.is_light,
     );
-    hits.actions.push((bar_r, UiAction::DragSeek(bar_r)));
+    let _ = time_sec;
+    hits.actions.push((Rect::new(bar_r.x - 4.0, bar_r.y - 3.0, bar_r.w + 8.0, bar_r.h + 6.0), UiAction::DragSeek(bar_r)));
 
-    // Bottom Row: Elapsed left (`0:15`), INLINE Volume Speaker + White Pill Slider CENTER, Remaining right (`-1:44`)!
-    let foot_y = bar_y + 23.0;
-    let left_t = fmt_mmss(smooth_pos as u32);
-    let rem_t = format!("-{}", fmt_mmss((st.media.duration_sec - smooth_pos).max(0.0) as u32));
-    draw_text_left(surf, gpu, &left_t, Rect::new(b.x + 4.0, foot_y, 58.0, 18.0), "GeistMono", 11.5, 500, pal.text_secondary);
-    draw_text_right(surf, gpu, &rem_t, Rect::new(b.x + b.w - 62.0, foot_y, 58.0, 18.0), "GeistMono", 11.5, 500, pal.text_secondary);
+    // 6. Bottom Row: Elapsed | Inline Volume Slider | Remaining
+    let foot_y = bar_y + 25.0;
+    let left_t = fmt_mmss(eff_pos as u32);
+    let rem_t = format!("-{}", fmt_mmss((st.media.duration_sec - eff_pos).max(0.0) as u32));
+    draw_text_left(surf, gpu, &left_t, Rect::new(b.x + 4.0, foot_y, 58.0, 18.0), "GeistMono", 11.2, 500, if is_dragging_seek { pal.text_primary } else { pal.text_secondary });
+    draw_text_right(surf, gpu, &rem_t, Rect::new(b.x + b.w - 62.0, foot_y, 58.0, 18.0), "GeistMono", 11.2, 500, if is_dragging_seek { pal.text_primary } else { pal.text_secondary });
 
-    // Inline Center Volume Control (exact match to store_01, store_02, web_01!)
-    let vol_total_w = 136.0;
+    let vol_total_w = 142.0;
     let vol_x = b.x + (b.w - vol_total_w) * 0.5;
     let spk_r = Rect::new(vol_x, foot_y + 1.0, 18.0, 16.0);
+    let spk_hov = is_hovered(hover_pt, spk_r);
     draw_icon(
         gpu,
         surf,
         if st.telemetry.muted { Icon::VolumeX } else { Icon::Volume2 },
         Rect::new(spk_r.x + 1.0, spk_r.y + 1.0, 14.0, 14.0),
-        pal.text_secondary,
+        if spk_hov { pal.text_primary } else { pal.text_secondary },
         1.6,
     );
     hits.actions.push((spk_r, UiAction::ToggleMute));
 
-    let vbar = Rect::new(vol_x + 24.0, foot_y + 7.0, 110.0, 4.0);
-    fill_rrect(surf, vbar, 2.0, pal.text_primary.with_alpha(0.18));
+    let vbar = Rect::new(vol_x + 24.0, foot_y + 6.5, 114.0, 4.5);
+    let vbar_hit = Rect::new(vbar.x - 4.0, vbar.y - 8.0, vbar.w + 8.0, 20.0);
+    let v_hov = is_hovered(hover_pt, vbar_hit);
+    fill_rrect(surf, vbar, 2.25, pal.text_primary.with_alpha(0.18));
     let vfrac = if st.telemetry.muted { 0.0 } else { (st.telemetry.volume / 100.0).clamp(0.0, 1.0) };
     if vfrac > 0.01 {
-        fill_rrect(surf, Rect::new(vbar.x, vbar.y, (vbar.w * vfrac).max(4.0), vbar.h), 2.0, pal.text_primary);
+        fill_rrect(surf, Rect::new(vbar.x, vbar.y, (vbar.w * vfrac).max(4.5), vbar.h), 2.25, pal.text_primary);
     }
-    hits.actions.push((Rect::new(vbar.x - 4.0, vbar.y - 8.0, vbar.w + 8.0, 20.0), UiAction::DragVolume(vbar)));
+    if v_hov {
+        fill_circle(surf, vbar.x + vbar.w * vfrac, vbar.y + vbar.h * 0.5, 5.0, pal.text_primary);
+    }
+    hits.actions.push((vbar_hit, UiAction::DragVolume(vbar)));
 }
 
 /* ==================== 2. SHELF PANEL (EXACT MATCH TO store_10 & web_14) ==================== */
-fn draw_tab_shelf(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hits: &mut FrameHits) {
+fn draw_tab_shelf(
+    gpu: &GpuCore,
+    surf: &mut WindowSurface,
+    st: &AppState,
+    b: Rect,
+    pal: &ThemePalette,
+    font: &str,
+    hover_pt: Option<(f32, f32)>,
+    hits: &mut FrameHits,
+) {
     // Header: "Shelf · N files" left, white pill "[📱 Send to phone]" + trash icon right!
     draw_text_left(surf, gpu, "Shelf", Rect::new(b.x + 2.0, b.y + 2.0, 44.0, 22.0), font, 13.0, 650, pal.text_primary);
     let sub = if st.shelf.is_empty() {
@@ -1405,12 +1804,21 @@ fn draw_tab_shelf(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rec
 
     let trash_r = Rect::new(b.x + b.w - 28.0, b.y + 1.0, 26.0, 26.0);
     if !st.shelf.is_empty() {
-        draw_icon(gpu, surf, Icon::Trash, Rect::new(trash_r.x + 5.0, trash_r.y + 5.0, 16.0, 16.0), pal.text_secondary, 1.55);
+        let thov = is_hovered(hover_pt, trash_r);
+        if thov {
+            fill_rrect(surf, trash_r, 8.0, COLOR_RED.with_alpha(0.18));
+        }
+        draw_icon(gpu, surf, Icon::Trash, Rect::new(trash_r.x + 5.0, trash_r.y + 5.0, 16.0, 16.0), if thov { COLOR_RED } else { pal.text_secondary }, 1.55);
         hits.actions.push((trash_r, UiAction::ClearShelf));
     }
 
     let send_r = Rect::new(b.x + b.w - if st.shelf.is_empty() { 132.0 } else { 166.0 }, b.y + 1.0, 130.0, 26.0);
-    let pill_bg = if pal.is_light { Rgba::hex(0x111114) } else { Rgba::rgb(255, 255, 255) };
+    let send_hov = is_hovered(hover_pt, send_r);
+    let pill_bg = if pal.is_light {
+        Rgba::hex(0x111114).with_alpha(if send_hov { 0.98 } else { 0.90 })
+    } else {
+        Rgba::from_u8(255, 255, 255, if send_hov { 255 } else { 236 })
+    };
     let pill_fg = if pal.is_light { Rgba::rgb(255, 255, 255) } else { Rgba::hex(0x0c0c0e) };
     fill_rrect(surf, send_r, 13.0, pill_bg);
     draw_icon(gpu, surf, Icon::Smartphone, Rect::new(send_r.x + 12.0, send_r.y + 6.0, 14.0, 14.0), pill_fg, 1.65);
@@ -1428,13 +1836,17 @@ fn draw_tab_shelf(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rec
         return;
     }
 
-    // Horizontal row of crisp file-type tiles matching store_10!
+    // Horizontal row of crisp file-type tiles matching store_10 with hover highlight + remove button!
     let cols = 5usize;
     let gap = 10.0;
     let cw = (area.w - gap * (cols as f32 - 1.0)) / cols as f32;
     for (i, f) in st.shelf.iter().take(cols).enumerate() {
         let cx = area.x + i as f32 * (cw + gap);
         let tile = Rect::new(cx, area.y + 4.0, cw, area.h - 8.0);
+        let hov = is_hovered(hover_pt, tile);
+        if hov {
+            fill_rrect(surf, tile, 14.0, pal.chip_bg);
+        }
         let box_sz = (cw - 8.0).min(78.0);
         let box_r = Rect::new(tile.x + (tile.w - box_sz) * 0.5, tile.y + 2.0, box_sz, box_sz);
         let ext = f.ext.to_ascii_lowercase();
@@ -1447,12 +1859,18 @@ fn draw_tab_shelf(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rec
             _ => (Rgba::hex(0xdce8f8), COLOR_BLUE, Icon::File),
         };
         fill_rrect(surf, box_r, 13.0, bg);
-        stroke_rrect(surf, box_r, 13.0, pal.rim_stroke, 1.0);
+        stroke_rrect(surf, box_r, 13.0, if hov { pal.accent.with_alpha(0.75) } else { pal.rim_stroke }, if hov { 1.3 } else { 1.0 });
         draw_icon(gpu, surf, ic, Rect::new(box_r.x + box_sz * 0.25, box_r.y + box_sz * 0.2, box_sz * 0.5, box_sz * 0.5), badge, 1.8);
         if !ext.is_empty() {
             let tag_r = Rect::new(box_r.x + 12.0, box_r.y + box_sz - 22.0, box_sz - 24.0, 15.0);
             fill_rrect(surf, tag_r, 4.0, badge);
             draw_text_center(surf, gpu, &ext.to_ascii_uppercase(), tag_r, "GeistMono", 8.5, 700, Rgba::rgb(255, 255, 255));
+        }
+        if hov {
+            let rm_r = Rect::new(box_r.x + box_r.w - 19.0, box_r.y + 3.0, 16.0, 16.0);
+            fill_circle(surf, rm_r.x + 8.0, rm_r.y + 8.0, 8.0, Rgba::from_u8(16, 16, 22, 220));
+            draw_icon(gpu, surf, Icon::Close, Rect::new(rm_r.x + 3.5, rm_r.y + 3.5, 9.0, 9.0), Rgba::rgb(255, 255, 255), 1.5);
+            hits.actions.push((rm_r, UiAction::RemoveShelfFile(i)));
         }
         draw_text_center(surf, gpu, &f.name, Rect::new(tile.x, box_r.y + box_r.h + 6.0, tile.w, 16.0), font, 10.5, 500, pal.text_primary);
         draw_text_center(surf, gpu, &fmt_bytes(f.size_bytes), Rect::new(tile.x, box_r.y + box_r.h + 22.0, tile.w, 14.0), "GeistMono", 9.0, 450, pal.text_muted);
@@ -1461,20 +1879,32 @@ fn draw_tab_shelf(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rec
 }
 
 /* ==================== 3. CLIPBOARD PANEL (SCROLLABLE 100-ITEM HISTORY + DELETE + COPIED BADGE) ==================== */
-fn draw_tab_clipboard(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hits: &mut FrameHits) {
+fn draw_tab_clipboard(
+    gpu: &GpuCore,
+    surf: &mut WindowSurface,
+    st: &AppState,
+    b: Rect,
+    pal: &ThemePalette,
+    font: &str,
+    hover_pt: Option<(f32, f32)>,
+    hits: &mut FrameHits,
+) {
     let filters = ["All", "Text", "Links", "Images", "Files", "Snippets"];
     let mut fx = b.x;
     for (idx, lbl) in filters.iter().enumerate() {
         let fw = (lbl.len() as f32 * 6.5 + 18.0).max(36.0);
         let fr = Rect::new(fx, b.y, fw, 26.0);
         let active = st.clipboard_filter == idx;
+        let hov = is_hovered(hover_pt, fr);
         if active {
             fill_rrect(surf, fr, 13.0, if pal.is_light { Rgba::hex(0x111114) } else { Rgba::rgb(255, 255, 255) });
         } else {
-            fill_rrect(surf, fr, 13.0, pal.chip_bg);
+            fill_rrect(surf, fr, 13.0, if hov { pal.text_primary.with_alpha(0.14) } else { pal.chip_bg });
         }
         let tc = if active {
             if pal.is_light { Rgba::rgb(255, 255, 255) } else { Rgba::hex(0x0c0c0e) }
+        } else if hov {
+            pal.text_primary
         } else {
             pal.text_secondary
         };
@@ -1484,20 +1914,20 @@ fn draw_tab_clipboard(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b:
     }
 
     let clr = Rect::new(b.x + b.w - 44.0, b.y, 44.0, 26.0);
-    draw_text_right(surf, gpu, crate::core::i18n::tr(&st.settings.language, "Clear"), clr, font, 11.0, 500, pal.text_muted);
+    draw_text_right(surf, gpu, crate::core::i18n::tr(&st.settings.language, "Clear"), clr, font, 11.0, 500, if is_hovered(hover_pt, clr) { COLOR_RED } else { pal.text_muted });
     hits.actions.push((clr, UiAction::ClearClipboard));
 
     let area = Rect::new(b.x, b.y + 34.0, b.w, b.h - 34.0);
 
-    // Snippets view
     if st.clipboard_filter == 5 {
         let cols = 3usize;
         let gap = 9.0;
         let cw = (area.w - gap * 2.0) / cols as f32;
         for (i, snip) in st.settings.snippets.iter().take(3).enumerate() {
             let cr = Rect::new(area.x + i as f32 * (cw + gap), area.y, cw, area.h - 2.0);
-            fill_rrect(surf, cr, 13.0, pal.card_bg);
-            stroke_rrect(surf, cr, 13.0, pal.rim_stroke, 1.0);
+            let hov = is_hovered(hover_pt, cr);
+            fill_rrect(surf, cr, 13.0, if hov { pal.chip_bg } else { pal.card_bg });
+            stroke_rrect(surf, cr, 13.0, if hov { pal.accent.with_alpha(0.65) } else { pal.rim_stroke }, 1.0);
             fill_rrect(surf, Rect::new(cr.x, cr.y, cr.w, 26.0), 13.0, pal.accent.with_alpha(0.22));
             draw_icon(gpu, surf, Icon::Sparkles, Rect::new(cr.x + 10.0, cr.y + 6.0, 13.0, 13.0), pal.accent_text, 1.6);
             draw_text_left(surf, gpu, "Snippet", Rect::new(cr.x + 28.0, cr.y, 70.0, 26.0), font, 10.8, 600, pal.accent_text);
@@ -1533,13 +1963,12 @@ fn draw_tab_clipboard(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b:
     let max_off = total.saturating_sub(page_sz);
     let off = st.clipboard_scroll.min(max_off);
 
-    // Sleek inline scroll / pagination controls (`< 1-3 / 24 >`) right beside Clear when more items exist!
     if total > page_sz {
         let nav_x = b.x + b.w - 146.0;
         let prev_r = Rect::new(nav_x, b.y + 3.0, 20.0, 20.0);
         let next_r = Rect::new(nav_x + 76.0, b.y + 3.0, 20.0, 20.0);
-        fill_rrect(surf, prev_r, 6.0, pal.chip_bg);
-        fill_rrect(surf, next_r, 6.0, pal.chip_bg);
+        fill_rrect(surf, prev_r, 6.0, if is_hovered(hover_pt, prev_r) { pal.text_primary.with_alpha(0.16) } else { pal.chip_bg });
+        fill_rrect(surf, next_r, 6.0, if is_hovered(hover_pt, next_r) { pal.text_primary.with_alpha(0.16) } else { pal.chip_bg });
         draw_text_center(surf, gpu, "‹", prev_r, "GeistMono", 12.0, 700, if off > 0 { pal.text_primary } else { pal.text_muted });
         draw_text_center(surf, gpu, "›", next_r, "GeistMono", 12.0, 700, if off < max_off { pal.text_primary } else { pal.text_muted });
         let end_i = (off + page_sz).min(total);
@@ -1557,7 +1986,6 @@ fn draw_tab_clipboard(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b:
         .last_copied_clip
         .and_then(|(id, t)| if t.elapsed().as_millis() < 1800 { Some(id) } else { None });
 
-    // 2-column compact List layout when user selects `Clipboard layout: List` in Settings -> Panels!
     if st.settings.clipboard_list_layout {
         let gap = 7.0;
         let cw = (area.w - gap) * 0.5;
@@ -1567,8 +1995,9 @@ fn draw_tab_clipboard(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b:
             let row = slot / 2;
             let cr = Rect::new(area.x + col as f32 * (cw + gap), area.y + row as f32 * (rh + gap), cw, rh);
             let just_copied = copied_id == Some(item.id);
-            fill_rrect(surf, cr, 10.0, if just_copied { COLOR_GREEN.with_alpha(0.14) } else { pal.card_bg });
-            stroke_rrect(surf, cr, 10.0, if just_copied { COLOR_GREEN.with_alpha(0.85) } else { pal.rim_stroke }, if just_copied { 1.3 } else { 1.0 });
+            let hov = is_hovered(hover_pt, cr);
+            fill_rrect(surf, cr, 10.0, if just_copied { COLOR_GREEN.with_alpha(0.14) } else if hov { pal.chip_bg } else { pal.card_bg });
+            stroke_rrect(surf, cr, 10.0, if just_copied { COLOR_GREEN.with_alpha(0.85) } else if hov { pal.accent.with_alpha(0.55) } else { pal.rim_stroke }, if just_copied { 1.3 } else { 1.0 });
             let (fg, ic) = match item.kind {
                 ClipKind::File | ClipKind::Path => (COLOR_AMBER, Icon::File),
                 ClipKind::Image => (COLOR_BLUE, Icon::Image),
@@ -1591,8 +2020,8 @@ fn draw_tab_clipboard(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b:
             draw_text_left(surf, gpu, &one_line, Rect::new(cr.x + 28.0, cr.y, cr.w - 76.0, cr.h), font, 10.6, if just_copied { 650 } else { 500 }, if just_copied { COLOR_GREEN } else { pal.text_primary });
             let pin_r = Rect::new(cr.x + cr.w - 44.0, cr.y + (cr.h - 18.0) * 0.5, 18.0, 18.0);
             let del_r = Rect::new(cr.x + cr.w - 23.0, cr.y + (cr.h - 18.0) * 0.5, 18.0, 18.0);
-            draw_icon(gpu, surf, Icon::Pin, Rect::new(pin_r.x + 3.0, pin_r.y + 3.0, 12.0, 12.0), if item.pinned { pal.accent_text } else { pal.text_muted }, 1.45);
-            draw_icon(gpu, surf, Icon::Close, Rect::new(del_r.x + 4.0, del_r.y + 4.0, 10.0, 10.0), pal.text_muted, 1.5);
+            draw_icon(gpu, surf, Icon::Pin, Rect::new(pin_r.x + 3.0, pin_r.y + 3.0, 12.0, 12.0), if item.pinned { pal.accent_text } else if is_hovered(hover_pt, pin_r) { pal.text_primary } else { pal.text_muted }, 1.45);
+            draw_icon(gpu, surf, Icon::Close, Rect::new(del_r.x + 4.0, del_r.y + 4.0, 10.0, 10.0), if is_hovered(hover_pt, del_r) { COLOR_RED } else { pal.text_muted }, 1.5);
             hits.actions.push((del_r, UiAction::DeleteClip(*orig_i)));
             hits.actions.push((pin_r, UiAction::PinClip(*orig_i)));
             hits.actions.push((cr, UiAction::CopyClip(*orig_i)));
@@ -1600,20 +2029,20 @@ fn draw_tab_clipboard(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b:
         return;
     }
 
-    // 3 side-by-side vertical cards with color-tinted header + live colour swatch + per-item Pin & Delete + Copied! badge!
     let cols = 3usize;
     let gap = 9.0;
     let cw = (area.w - gap * 2.0) / cols as f32;
     for (slot, (orig_i, item)) in items.iter().skip(off).take(cols).enumerate() {
         let cr = Rect::new(area.x + slot as f32 * (cw + gap), area.y, cw, area.h - 2.0);
         let just_copied = copied_id == Some(item.id);
-        fill_rrect(surf, cr, 13.0, pal.card_bg);
+        let hov = is_hovered(hover_pt, cr);
+        fill_rrect(surf, cr, 13.0, if hov && !just_copied { pal.chip_bg } else { pal.card_bg });
         stroke_rrect(
             surf,
             cr,
             13.0,
-            if just_copied { COLOR_GREEN.with_alpha(0.9) } else { pal.rim_stroke },
-            if just_copied { 1.45 } else { 1.0 },
+            if just_copied { COLOR_GREEN.with_alpha(0.9) } else if hov { pal.accent.with_alpha(0.65) } else { pal.rim_stroke },
+            if just_copied || hov { 1.35 } else { 1.0 },
         );
 
         let (hdr_bg, hdr_fg, kind_lbl, ic) = match item.kind {
@@ -1676,8 +2105,8 @@ fn draw_tab_clipboard(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b:
 
         let pin_r = Rect::new(cr.x + cr.w - 46.0, cr.y + cr.h - 23.0, 18.0, 18.0);
         let del_r = Rect::new(cr.x + cr.w - 24.0, cr.y + cr.h - 23.0, 18.0, 18.0);
-        draw_icon(gpu, surf, Icon::Pin, Rect::new(pin_r.x + 3.0, pin_r.y + 3.0, 12.0, 12.0), if item.pinned { pal.accent_text } else { pal.text_muted }, 1.5);
-        draw_icon(gpu, surf, Icon::Close, Rect::new(del_r.x + 4.0, del_r.y + 4.0, 10.0, 10.0), pal.text_muted, 1.5);
+        draw_icon(gpu, surf, Icon::Pin, Rect::new(pin_r.x + 3.0, pin_r.y + 3.0, 12.0, 12.0), if item.pinned { pal.accent_text } else if is_hovered(hover_pt, pin_r) { pal.text_primary } else { pal.text_muted }, 1.5);
+        draw_icon(gpu, surf, Icon::Close, Rect::new(del_r.x + 4.0, del_r.y + 4.0, 10.0, 10.0), if is_hovered(hover_pt, del_r) { COLOR_RED } else { pal.text_muted }, 1.5);
         hits.actions.push((del_r, UiAction::DeleteClip(*orig_i)));
         hits.actions.push((pin_r, UiAction::PinClip(*orig_i)));
         hits.actions.push((cr, UiAction::CopyClip(*orig_i)));
@@ -1694,6 +2123,7 @@ fn draw_tab_widgets(
     font: &str,
     time_sec: f32,
     pet_hop: f32,
+    hover_pt: Option<(f32, f32)>,
     hits: &mut FrameHits,
 ) {
     let gap = 8.0;
@@ -1705,22 +2135,21 @@ fn draw_tab_widgets(
         let col = slot % 2;
         let row = slot / 2;
         let r = Rect::new(b.x + col as f32 * (cw + gap), b.y + row as f32 * (ch + gap), cw, ch);
-        fill_rrect(surf, r, 15.0, pal.card_bg);
-        stroke_rrect(surf, r, 15.0, pal.rim_stroke, 1.0);
+        let hov = is_hovered(hover_pt, r);
+        fill_rrect(surf, r, 15.0, if hov { pal.chip_bg } else { pal.card_bg });
+        stroke_rrect(surf, r, 15.0, if hov { pal.accent.with_alpha(0.55) } else { pal.rim_stroke }, if hov { 1.2 } else { 1.0 });
 
         let inner = Rect::new(r.x + 14.0, r.y + 10.0, r.w - 28.0, r.h - 20.0);
         draw_widget_card_content(gpu, surf, st, kind, inner, pal, font, time_sec, pet_hop, Some(hits));
-        // Dragging any widget card off the Island pins it directly onto the Desktop where you drop it!
         hits.actions.push((r, UiAction::DragWidget(kind)));
     }
 
-    // Exact store_07 floating circular Reminder Bell button at the dead center intersection of the 2x2 grid!
     let bell_r = Rect::new(b.x + b.w * 0.5 - 16.0, b.y + b.h * 0.5 - 16.0, 32.0, 32.0);
+    let bell_hov = is_hovered(hover_pt, bell_r);
     fill_circle(surf, bell_r.x + 16.0, bell_r.y + 16.0, 17.5, pal.surface_bg);
-    fill_circle(surf, bell_r.x + 16.0, bell_r.y + 16.0, 15.5, pal.card_bg);
-    stroke_rrect(surf, bell_r, 16.0, pal.text_primary.with_alpha(0.22), 1.0);
-    draw_icon(gpu, surf, Icon::Bell, Rect::new(bell_r.x + 8.0, bell_r.y + 8.0, 16.0, 16.0), pal.text_primary, 1.6);
-    // Insert bell hit at FRONT so it always wins over underlying widget corners!
+    fill_circle(surf, bell_r.x + 16.0, bell_r.y + 16.0, 15.5, if bell_hov { pal.chip_bg } else { pal.card_bg });
+    stroke_rrect(surf, bell_r, 16.0, if bell_hov { pal.accent } else { pal.text_primary.with_alpha(0.22) }, if bell_hov { 1.3 } else { 1.0 });
+    draw_icon(gpu, surf, Icon::Bell, Rect::new(bell_r.x + 8.0, bell_r.y + 8.0, 16.0, 16.0), if bell_hov { pal.accent_text } else { pal.text_primary }, 1.6);
     hits.actions.insert(0, (bell_r, UiAction::AddQuickReminder("Quick 15m reminder".into())));
 }
 
@@ -2075,14 +2504,24 @@ pub fn draw_widget_card_content(
 }
 
 /* ==================== 5. CONTROLS PANEL ==================== */
-fn draw_tab_controls(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hits: &mut FrameHits) {
+fn draw_tab_controls(
+    gpu: &GpuCore,
+    surf: &mut WindowSurface,
+    st: &AppState,
+    b: Rect,
+    pal: &ThemePalette,
+    font: &str,
+    hover_pt: Option<(f32, f32)>,
+    hits: &mut FrameHits,
+) {
     let half = (b.w - 8.0) * 0.5;
     let pill_fg = if pal.is_light { Rgba::hex(0x111114) } else { Rgba::rgb(255, 255, 255) };
 
     // Volume Card
     let vc = Rect::new(b.x, b.y, half, 50.0);
+    let v_hov = is_hovered(hover_pt, vc);
     fill_rrect(surf, vc, 13.0, pal.card_bg);
-    stroke_rrect(surf, vc, 13.0, pal.rim_stroke, 1.0);
+    stroke_rrect(surf, vc, 13.0, if v_hov { pal.accent.with_alpha(0.55) } else { pal.rim_stroke }, 1.0);
     draw_icon(gpu, surf, if st.telemetry.muted { Icon::VolumeX } else { Icon::Volume2 }, Rect::new(vc.x + 12.0, vc.y + 9.0, 14.0, 14.0), pal.text_secondary, 1.6);
     draw_text_left(surf, gpu, "Volume", Rect::new(vc.x + 31.0, vc.y + 8.0, 80.0, 16.0), font, 11.2, 600, pal.text_secondary);
     draw_text_right(surf, gpu, &format!("{:.0}%", st.telemetry.volume), Rect::new(vc.x + vc.w - 50.0, vc.y + 8.0, 38.0, 16.0), "GeistMono", 11.0, 650, pal.text_primary);
@@ -2090,12 +2529,14 @@ fn draw_tab_controls(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: 
     fill_rrect(surf, vbar, 3.0, pal.chip_bg);
     let vfrac = (st.telemetry.volume / 100.0).clamp(0.0, 1.0);
     fill_rrect(surf, Rect::new(vbar.x, vbar.y, (vbar.w * vfrac).max(6.0), vbar.h), 3.0, pill_fg);
+    fill_circle(surf, vbar.x + vbar.w * vfrac, vbar.y + 3.0, if v_hov { 6.0 } else { 4.8 }, pill_fg);
     hits.actions.push((Rect::new(vbar.x - 4.0, vbar.y - 10.0, vbar.w + 8.0, 24.0), UiAction::DragVolume(vbar)));
 
     // Brightness Card
     let bc = Rect::new(b.x + half + 8.0, b.y, half, 50.0);
+    let b_hov = is_hovered(hover_pt, bc);
     fill_rrect(surf, bc, 13.0, pal.card_bg);
-    stroke_rrect(surf, bc, 13.0, pal.rim_stroke, 1.0);
+    stroke_rrect(surf, bc, 13.0, if b_hov { COLOR_YELLOW.with_alpha(0.55) } else { pal.rim_stroke }, 1.0);
     draw_icon(gpu, surf, Icon::Sun, Rect::new(bc.x + 12.0, bc.y + 9.0, 14.0, 14.0), COLOR_YELLOW, 1.6);
     draw_text_left(surf, gpu, "Brightness", Rect::new(bc.x + 31.0, bc.y + 8.0, 86.0, 16.0), font, 11.2, 600, pal.text_secondary);
     draw_text_right(surf, gpu, &format!("{:.0}%", st.telemetry.brightness), Rect::new(bc.x + bc.w - 50.0, bc.y + 8.0, 38.0, 16.0), "GeistMono", 11.0, 650, pal.text_primary);
@@ -2103,6 +2544,7 @@ fn draw_tab_controls(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: 
     fill_rrect(surf, bbar, 3.0, pal.chip_bg);
     let bfrac = (st.telemetry.brightness / 100.0).clamp(0.0, 1.0);
     fill_rrect(surf, Rect::new(bbar.x, bbar.y, (bbar.w * bfrac).max(6.0), bbar.h), 3.0, pill_fg);
+    fill_circle(surf, bbar.x + bbar.w * bfrac, bbar.y + 3.0, if b_hov { 6.0 } else { 4.8 }, pill_fg);
     hits.actions.push((Rect::new(bbar.x - 4.0, bbar.y - 10.0, bbar.w + 8.0, 24.0), UiAction::DragBrightness(bbar)));
 
     // 8 Quick Toggle Tiles (2x4)
@@ -2122,19 +2564,24 @@ fn draw_tab_controls(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: 
         let col = idx % 4;
         let row = idx / 4;
         let tr = Rect::new(b.x + col as f32 * (tw + 8.0), b.y + 58.0 + row as f32 * (th + 8.0), tw, th);
+        let hov = is_hovered(hover_pt, tr);
         let tile_bg = if active {
             if pal.is_light { Rgba::hex(0x111114) } else { Rgba::rgb(255, 255, 255) }
+        } else if hov {
+            pal.chip_bg
         } else {
             pal.card_bg
         };
         let tile_fg = if active {
             if pal.is_light { Rgba::rgb(255, 255, 255) } else { Rgba::hex(0x0c0c0e) }
+        } else if hov {
+            pal.text_primary
         } else {
             pal.text_secondary
         };
         fill_rrect(surf, tr, 12.0, tile_bg);
         if !active {
-            stroke_rrect(surf, tr, 12.0, pal.rim_stroke, 1.0);
+            stroke_rrect(surf, tr, 12.0, if hov { pal.accent.with_alpha(0.55) } else { pal.rim_stroke }, 1.0);
         }
         draw_icon(gpu, surf, ic, Rect::new(tr.x + 11.0, tr.y + (tr.h - 15.0) * 0.5, 15.0, 15.0), tile_fg, 1.65);
         draw_text_left(surf, gpu, lbl, Rect::new(tr.x + 31.0, tr.y, tr.w - 36.0, tr.h), font, 11.0, if active { 650 } else { 550 }, tile_fg);
@@ -2143,7 +2590,16 @@ fn draw_tab_controls(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: 
 }
 
 /* ==================== 6. LAUNCHER PANEL ==================== */
-fn draw_tab_launcher(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hits: &mut FrameHits) {
+fn draw_tab_launcher(
+    gpu: &GpuCore,
+    surf: &mut WindowSurface,
+    st: &AppState,
+    b: Rect,
+    pal: &ThemePalette,
+    font: &str,
+    hover_pt: Option<(f32, f32)>,
+    hits: &mut FrameHits,
+) {
     let chips: [(&str, Icon, UiAction); 4] = [
         ("Screenshot", Icon::Camera, UiAction::TakeScreenshot),
         ("Snip", Icon::Scissors, UiAction::SnipArea),
@@ -2153,9 +2609,10 @@ fn draw_tab_launcher(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: 
     let cw = (b.w - 24.0) / 4.0;
     for (i, (lbl, ic, act)) in chips.into_iter().enumerate() {
         let cr = Rect::new(b.x + i as f32 * (cw + 8.0), b.y, cw, 34.0);
-        fill_rrect(surf, cr, 11.0, pal.card_bg);
-        stroke_rrect(surf, cr, 11.0, pal.rim_stroke, 1.0);
-        draw_icon(gpu, surf, ic, Rect::new(cr.x + 11.0, cr.y + 9.5, 15.0, 15.0), pal.text_primary, 1.6);
+        let hov = is_hovered(hover_pt, cr);
+        fill_rrect(surf, cr, 11.0, if hov { pal.chip_bg } else { pal.card_bg });
+        stroke_rrect(surf, cr, 11.0, if hov { pal.accent.with_alpha(0.6) } else { pal.rim_stroke }, 1.0);
+        draw_icon(gpu, surf, ic, Rect::new(cr.x + 11.0, cr.y + 9.5, 15.0, 15.0), if hov { pal.accent_text } else { pal.text_primary }, 1.6);
         draw_text_left(surf, gpu, lbl, Rect::new(cr.x + 31.0, cr.y, cr.w - 36.0, cr.h), font, 11.0, 600, pal.text_primary);
         hits.actions.push((cr, act));
     }
@@ -2166,57 +2623,65 @@ fn draw_tab_launcher(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: 
         let col = i % 3;
         let row = i / 3;
         let sr = Rect::new(b.x + col as f32 * (sw + 8.0), b.y + 42.0 + row as f32 * (sh + 8.0), sw, sh);
-        fill_rrect(surf, sr, 12.0, pal.card_bg);
-        stroke_rrect(surf, sr, 12.0, pal.rim_stroke, 1.0);
+        let hov = is_hovered(hover_pt, sr);
+        fill_rrect(surf, sr, 12.0, if hov { pal.chip_bg } else { pal.card_bg });
+        stroke_rrect(surf, sr, 12.0, if hov { pal.accent.with_alpha(0.65) } else { pal.rim_stroke }, 1.0);
         let target = &st.settings.launch_apps[i];
         let name = if target.is_empty() { format!("Slot {}", i + 1) } else { friendly_slot_name(target) };
-        draw_text_left(surf, gpu, &name, Rect::new(sr.x + 12.0, sr.y + 10.0, sr.w - 24.0, 18.0), font, 12.0, 600, pal.text_primary);
-        draw_text_left(surf, gpu, &format!("Slot {}", i + 1), Rect::new(sr.x + 12.0, sr.y + 30.0, sr.w - 24.0, 14.0), "GeistMono", 9.5, 450, pal.text_muted);
+
+        let badge = Rect::new(sr.x + 10.0, sr.y + (sr.h - 32.0) * 0.5, 32.0, 32.0);
+        let mut drew_ic = false;
+        if !target.is_empty() {
+            if let Some(ic_data) = crate::integrations::app_icons::get_cached_app_icon(target, None) {
+                if let Some(bmp) = surf.get_or_upload_arc_icon(&ic_data) {
+                    draw_rounded_bitmap(gpu, surf, &bmp, badge, 8.0);
+                    drew_ic = true;
+                }
+            }
+        }
+        if !drew_ic {
+            let hint_ic = match target.to_ascii_lowercase().as_str() {
+                s if s == "wt" || s.contains("terminal") => Icon::Terminal,
+                s if s.starts_with("ms-settings") => Icon::Settings,
+                s if s.contains("explorer") => Icon::Folder,
+                s if s.contains("taskmgr") => Icon::Sliders,
+                s if s.contains("calc") => Icon::Gauge,
+                s if s.contains("notepad") => Icon::Clipboard,
+                _ => Icon::ExternalLink,
+            };
+            fill_rrect(surf, badge, 8.0, pal.chip_bg);
+            draw_icon(gpu, surf, hint_ic, Rect::new(badge.x + 8.0, badge.y + 8.0, 16.0, 16.0), pal.accent_text, 1.5);
+        }
+
+        draw_text_left(surf, gpu, &name, Rect::new(badge.x + 40.0, sr.y + 11.0, sr.w - 58.0, 18.0), font, 12.0, 600, pal.text_primary);
+        draw_text_left(surf, gpu, &format!("Slot {}", i + 1), Rect::new(badge.x + 40.0, sr.y + 30.0, sr.w - 58.0, 14.0), "GeistMono", 9.5, 450, pal.text_muted);
         hits.actions.push((sr, UiAction::LaunchSlot(i)));
     }
 }
 
-/* ==================== 7. CALL PANEL ==================== */
-fn draw_tab_call(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hits: &mut FrameHits) {
-    let left = Rect::new(b.x, b.y, 174.0, b.h - 2.0);
-    fill_rrect(surf, left, 14.0, pal.card_bg);
-    stroke_rrect(surf, left, 14.0, pal.rim_stroke, 1.0);
-    draw_icon(gpu, surf, Icon::Camera, Rect::new(left.x + (left.w - 24.0) * 0.5, left.y + 42.0, 24.0, 24.0), pal.text_muted, 1.6);
-    let cam_lbl = if let Some(app) = &st.privacy.cam_app {
-        format!("Camera · {}", app)
-    } else {
-        "Camera preview".into()
-    };
-    draw_text_center(surf, gpu, &cam_lbl, Rect::new(left.x + 8.0, left.y + 74.0, left.w - 16.0, 20.0), font, 11.0, 550, pal.text_secondary);
+/* ==================== 7. AUDIO STUDIO, VISUALIZER & PER-APP MIXER PANEL ==================== */
+fn draw_tab_call(
+    gpu: &GpuCore,
+    surf: &mut WindowSurface,
+    st: &AppState,
+    springs: &IslandSprings,
+    b: Rect,
+    pal: &ThemePalette,
+    font: &str,
+    hover_pt: Option<(f32, f32)>,
+    hits: &mut FrameHits,
+) {
+    let pill_fg = if pal.is_light { Rgba::hex(0x111114) } else { Rgba::rgb(255, 255, 255) };
+    let on_fg = if pal.is_light { Rgba::rgb(255, 255, 255) } else { Rgba::hex(0x0c0c0e) };
 
-    let rx = b.x + 186.0;
-    let rw = b.w - 186.0;
-    let status = if let Some(app) = &st.privacy.mic_app {
-        format!("In call · {} ({})", app, fmt_mmss(st.call_active_secs))
-    } else {
-        "Ready for calls".into()
-    };
-    draw_text_left(surf, gpu, &status, Rect::new(rx, b.y + 4.0, rw, 22.0), font, 13.0, 650, pal.text_primary);
+    // 1. Top Row: Output Device Switcher + Mute | Input Device Switcher + Mic Mute
+    let row1_h = 30.0;
+    let half_w = (b.w - 8.0) * 0.5;
+    let mute_sz = 30.0;
 
-    let meter_lbl = if st.telemetry.mic_muted {
-        "Mic muted"
-    } else if st.telemetry.mic_level > 0.04 {
-        "Hearing you"
-    } else {
-        "Say something to test mic"
-    };
-    draw_text_left(surf, gpu, meter_lbl, Rect::new(rx, b.y + 32.0, rw, 16.0), font, 11.0, 500, if st.telemetry.mic_level > 0.04 { COLOR_GREEN } else { pal.text_secondary });
-    let mbar = Rect::new(rx, b.y + 54.0, rw, 8.0);
-    fill_rrect(surf, mbar, 4.0, pal.chip_bg);
-    fill_rrect(surf, Rect::new(mbar.x, mbar.y, mbar.w * st.telemetry.mic_level.clamp(0.02, 1.0), mbar.h), 4.0, if st.telemetry.mic_muted { COLOR_RED } else { COLOR_GREEN });
-
-    let mute_btn = Rect::new(rx, b.y + b.h - 36.0, 128.0, 32.0);
-    let m_bg = if st.telemetry.mic_muted { COLOR_RED } else if pal.is_light { Rgba::hex(0x111114) } else { Rgba::rgb(255, 255, 255) };
-    let m_fg = if st.telemetry.mic_muted || pal.is_light { Rgba::rgb(255, 255, 255) } else { Rgba::hex(0x0c0c0e) };
-    fill_rrect(surf, mute_btn, 16.0, m_bg);
-    draw_icon(gpu, surf, if st.telemetry.mic_muted { Icon::MicOff } else { Icon::Mic }, Rect::new(mute_btn.x + 13.0, mute_btn.y + 8.5, 15.0, 15.0), m_fg, 1.7);
-    draw_text_left(surf, gpu, if st.telemetry.mic_muted { "Unmute Mic" } else { "Mute Mic" }, Rect::new(mute_btn.x + 33.0, mute_btn.y, mute_btn.w - 38.0, mute_btn.h), font, 11.2, 650, m_fg);
-    hits.actions.push((mute_btn, UiAction::ToggleMicMute));
+    let out_open = st.audio_dropdown == AudioDropdown::Output;
+    let in_open = st.audio_dropdown == AudioDropdown::Input;
+    let dd_open = st.audio_dropdown != AudioDropdown::None;
 
     let cur_out = st
         .telemetry
@@ -2224,17 +2689,307 @@ fn draw_tab_call(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect
         .iter()
         .find(|(_, _, def)| *def)
         .map(|(_, n, _)| n.as_str())
-        .unwrap_or("Switch output");
-    let out_btn = Rect::new(rx + 136.0, b.y + b.h - 36.0, (rw - 136.0).max(96.0), 32.0);
-    fill_rrect(surf, out_btn, 16.0, pal.chip_bg);
-    stroke_rrect(surf, out_btn, 16.0, pal.rim_stroke, 1.0);
-    draw_icon(gpu, surf, Icon::Volume2, Rect::new(out_btn.x + 11.0, out_btn.y + 9.0, 14.0, 14.0), pal.text_secondary, 1.6);
-    draw_text_left(surf, gpu, cur_out, Rect::new(out_btn.x + 30.0, out_btn.y, out_btn.w - 38.0, out_btn.h), font, 10.8, 550, pal.text_primary);
-    hits.actions.push((out_btn, UiAction::CycleAudioOutput));
+        .unwrap_or("Default Speakers");
+    let out_btn = Rect::new(b.x, b.y, (half_w - mute_sz - 5.0).max(90.0), row1_h);
+    let out_hov = is_hovered(hover_pt, out_btn);
+    fill_rrect(surf, out_btn, 10.0, if out_open || out_hov { pal.chip_bg } else { pal.card_bg });
+    stroke_rrect(surf, out_btn, 10.0, if out_open { pal.accent } else if out_hov { pal.accent.with_alpha(0.55) } else { pal.rim_stroke }, if out_open { 1.3 } else { 1.0 });
+    draw_icon(gpu, surf, Icon::Headphones, Rect::new(out_btn.x + 9.0, out_btn.y + 8.0, 14.0, 14.0), pal.accent_text, 1.6);
+    draw_text_left(surf, gpu, cur_out, Rect::new(out_btn.x + 28.0, out_btn.y, (out_btn.w - 48.0).max(40.0), row1_h), font, 10.6, 550, pal.text_primary);
+    draw_text_right(surf, gpu, if out_open { "▴" } else { "▾" }, Rect::new(out_btn.x + out_btn.w - 20.0, out_btn.y, 14.0, row1_h), "GeistMono", 10.0, 650, if out_open { pal.accent_text } else { pal.text_muted });
+    hits.actions.push((out_btn, UiAction::ToggleAudioDropdown(AudioDropdown::Output)));
+
+    let out_mute_r = Rect::new(out_btn.x + out_btn.w + 5.0, b.y, mute_sz, row1_h);
+    let out_m_hov = is_hovered(hover_pt, out_mute_r);
+    let out_m_bg = if st.telemetry.muted { COLOR_RED } else if out_m_hov { pal.chip_bg } else { pal.card_bg };
+    fill_rrect(surf, out_mute_r, 10.0, out_m_bg);
+    if !st.telemetry.muted {
+        stroke_rrect(surf, out_mute_r, 10.0, if out_m_hov { pal.accent.with_alpha(0.55) } else { pal.rim_stroke }, 1.0);
+    }
+    draw_icon(
+        gpu,
+        surf,
+        if st.telemetry.muted { Icon::VolumeX } else { Icon::Volume2 },
+        Rect::new(out_mute_r.x + 8.0, out_mute_r.y + 8.0, 14.0, 14.0),
+        if st.telemetry.muted { Rgba::rgb(255, 255, 255) } else { pal.text_primary },
+        1.6,
+    );
+    if !dd_open {
+        hits.actions.push((out_mute_r, UiAction::ToggleMute));
+    }
+
+    let rx = b.x + half_w + 8.0;
+    let cur_in = st
+        .telemetry
+        .audio_inputs
+        .iter()
+        .find(|(_, _, def)| *def)
+        .map(|(_, n, _)| n.as_str())
+        .unwrap_or("Default Microphone");
+    let in_btn = Rect::new(rx, b.y, (half_w - mute_sz - 5.0).max(90.0), row1_h);
+    let in_hov = is_hovered(hover_pt, in_btn);
+    fill_rrect(surf, in_btn, 10.0, if in_open || in_hov { pal.chip_bg } else { pal.card_bg });
+    stroke_rrect(surf, in_btn, 10.0, if in_open { pal.accent } else if in_hov { pal.accent.with_alpha(0.55) } else { pal.rim_stroke }, if in_open { 1.3 } else { 1.0 });
+    draw_icon(gpu, surf, Icon::Mic, Rect::new(in_btn.x + 9.0, in_btn.y + 8.0, 14.0, 14.0), if st.telemetry.mic_level > 0.04 { COLOR_GREEN } else { pal.text_secondary }, 1.6);
+    draw_text_left(surf, gpu, cur_in, Rect::new(in_btn.x + 28.0, in_btn.y, (in_btn.w - 48.0).max(40.0), row1_h), font, 10.6, 550, pal.text_primary);
+    draw_text_right(surf, gpu, if in_open { "▴" } else { "▾" }, Rect::new(in_btn.x + in_btn.w - 20.0, in_btn.y, 14.0, row1_h), "GeistMono", 10.0, 650, if in_open { pal.accent_text } else { pal.text_muted });
+    hits.actions.push((in_btn, UiAction::ToggleAudioDropdown(AudioDropdown::Input)));
+
+    let mic_mute_r = Rect::new(in_btn.x + in_btn.w + 5.0, b.y, mute_sz, row1_h);
+    let mic_m_hov = is_hovered(hover_pt, mic_mute_r);
+    let mic_m_bg = if st.telemetry.mic_muted { COLOR_RED } else if mic_m_hov { pal.chip_bg } else { pal.card_bg };
+    fill_rrect(surf, mic_mute_r, 10.0, mic_m_bg);
+    if !st.telemetry.mic_muted {
+        stroke_rrect(surf, mic_mute_r, 10.0, if mic_m_hov { pal.accent.with_alpha(0.55) } else { pal.rim_stroke }, 1.0);
+    }
+    draw_icon(
+        gpu,
+        surf,
+        if st.telemetry.mic_muted { Icon::MicOff } else { Icon::Mic },
+        Rect::new(mic_mute_r.x + 8.0, mic_mute_r.y + 8.0, 14.0, 14.0),
+        if st.telemetry.mic_muted { Rgba::rgb(255, 255, 255) } else { pal.text_primary },
+        1.6,
+    );
+    if !dd_open {
+        hits.actions.push((mic_mute_r, UiAction::ToggleMicMute));
+    }
+
+    // 2. Middle Row: Live 24-Bar Audio Spectrum Visualizer + Master Volume Slider Card
+    let row2_y = b.y + row1_h + 7.0;
+    let row2_h = 48.0;
+    let viz_card = Rect::new(b.x, row2_y, half_w, row2_h);
+    fill_rrect(surf, viz_card, 12.0, pal.card_bg);
+    stroke_rrect(surf, viz_card, 12.0, pal.rim_stroke, 1.0);
+    let viz_lbl = if st.media.is_playing || st.media.audio_peak > 0.02 {
+        "Live Spectrum"
+    } else if st.telemetry.mic_level > 0.04 {
+        "Mic Active"
+    } else {
+        "Audio Idle"
+    };
+    draw_text_left(surf, gpu, viz_lbl, Rect::new(viz_card.x + 10.0, viz_card.y + 4.0, 110.0, 14.0), font, 9.6, 600, pal.text_secondary);
+    let peak_pct = (st.media.audio_peak.max(st.telemetry.mic_level) * 100.0).round() as u32;
+    draw_text_right(surf, gpu, &format!("{}%", peak_pct), Rect::new(viz_card.x + viz_card.w - 44.0, viz_card.y + 4.0, 34.0, 14.0), "GeistMono", 9.0, 600, pal.text_muted);
+
+    let bars_r = Rect::new(viz_card.x + 10.0, viz_card.y + 19.0, viz_card.w - 20.0, 22.0);
+    let bar_cnt = springs.audio_bars.len();
+    let gap = 2.5;
+    let bw = ((bars_r.w - gap * (bar_cnt as f32 - 1.0)) / bar_cnt as f32).max(2.0);
+    let mid_y = bars_r.y + bars_r.h * 0.5;
+    for (i, &val) in springs.audio_bars.iter().enumerate() {
+        let bh = (val * bars_r.h).clamp(3.0, bars_r.h);
+        let bx = bars_r.x + i as f32 * (bw + gap);
+        let col = if val > 0.65 {
+            pal.accent
+        } else if i % 2 == 0 {
+            pal.accent.with_alpha(0.75)
+        } else {
+            pal.text_primary.with_alpha(0.55)
+        };
+        fill_rrect(surf, Rect::new(bx, mid_y - bh * 0.5, bw, bh), bw * 0.5, col);
+        let pk = springs.audio_peaks[i];
+        if pk > val + 0.06 {
+            let ph = (pk * bars_r.h).clamp(3.0, bars_r.h);
+            fill_rrect(
+                surf,
+                Rect::new(bx, mid_y - ph * 0.5 - 1.5, bw, 1.8),
+                0.9,
+                pal.text_primary.with_alpha(0.65),
+            );
+        }
+    }
+
+    let mv_card = Rect::new(rx, row2_y, half_w, row2_h);
+    let mv_hov = !dd_open && is_hovered(hover_pt, mv_card);
+    fill_rrect(surf, mv_card, 12.0, pal.card_bg);
+    stroke_rrect(surf, mv_card, 12.0, if mv_hov { pal.accent.with_alpha(0.55) } else { pal.rim_stroke }, 1.0);
+    draw_icon(gpu, surf, if st.telemetry.muted { Icon::VolumeX } else { Icon::Volume2 }, Rect::new(mv_card.x + 10.0, mv_card.y + 8.0, 14.0, 14.0), pal.accent_text, 1.6);
+    draw_text_left(surf, gpu, "Master Volume", Rect::new(mv_card.x + 28.0, mv_card.y + 7.0, 110.0, 15.0), font, 10.8, 600, pal.text_secondary);
+    let mv_txt = if st.telemetry.muted { "Muted".into() } else { format!("{:.0}%", st.telemetry.volume) };
+    draw_text_right(surf, gpu, &mv_txt, Rect::new(mv_card.x + mv_card.w - 56.0, mv_card.y + 7.0, 44.0, 15.0), "GeistMono", 10.6, 650, if st.telemetry.muted { COLOR_RED } else { pal.text_primary });
+    let mbar = Rect::new(mv_card.x + 12.0, mv_card.y + 31.0, mv_card.w - 24.0, 6.0);
+    fill_rrect(surf, mbar, 3.0, pal.chip_bg);
+    let mfrac = if st.telemetry.muted { 0.0 } else { (st.telemetry.volume / 100.0).clamp(0.0, 1.0) };
+    fill_rrect(surf, Rect::new(mbar.x, mbar.y, (mbar.w * mfrac).max(5.0), mbar.h), 3.0, pill_fg);
+    fill_circle(surf, mbar.x + mbar.w * mfrac, mbar.y + 3.0, if mv_hov { 6.0 } else { 4.8 }, pill_fg);
+    if !dd_open {
+        hits.actions.push((Rect::new(mbar.x - 4.0, mbar.y - 10.0, mbar.w + 8.0, 24.0), UiAction::DragVolume(mbar)));
+    }
+
+    // 3. Bottom Section: Per-App Sound Sources Volume Mixer (scrollable 3 rows)
+    let mix_hdr_y = row2_y + row2_h + 8.0;
+    let sessions = &st.telemetry.audio_sessions;
+    let total = sessions.len();
+    let hdr_txt = if total == 0 {
+        "Sound Sources".to_string()
+    } else {
+        format!("Sound Sources · {} app{}", total, if total == 1 { "" } else { "s" })
+    };
+    draw_text_left(surf, gpu, &hdr_txt, Rect::new(b.x + 2.0, mix_hdr_y, b.w - 110.0, 18.0), font, 10.8, 600, pal.text_secondary);
+
+    let max_off = total.saturating_sub(3);
+    let off = st.audio_sessions_scroll.min(max_off);
+    if total > 3 {
+        let nav_x = b.x + b.w - 96.0;
+        let up_r = Rect::new(nav_x, mix_hdr_y, 20.0, 18.0);
+        let dn_r = Rect::new(nav_x + 76.0, mix_hdr_y, 20.0, 18.0);
+        fill_rrect(surf, up_r, 6.0, pal.chip_bg);
+        fill_rrect(surf, dn_r, 6.0, pal.chip_bg);
+        draw_text_center(surf, gpu, "▲", up_r, "GeistMono", 8.0, 700, if off > 0 { pal.text_primary } else { pal.text_muted });
+        draw_text_center(surf, gpu, "▼", dn_r, "GeistMono", 8.0, 700, if off < max_off { pal.text_primary } else { pal.text_muted });
+        let rng = format!("{}-{}/{}", off + 1, (off + 3).min(total), total);
+        draw_text_center(surf, gpu, &rng, Rect::new(nav_x + 20.0, mix_hdr_y, 56.0, 18.0), "GeistMono", 9.0, 600, pal.text_secondary);
+        if !dd_open {
+            hits.actions.push((up_r, UiAction::ScrollAudioSessions(-1)));
+            hits.actions.push((dn_r, UiAction::ScrollAudioSessions(1)));
+        }
+    }
+
+    let list_y = mix_hdr_y + 22.0;
+    if !sessions.is_empty() {
+        let row_h = ((b.y + b.h - list_y - 8.0) / 3.0).clamp(28.0, 34.0);
+        for (slot, s) in sessions.iter().skip(off).take(3).enumerate() {
+            let rr = Rect::new(b.x, list_y + slot as f32 * (row_h + 4.0), b.w, row_h);
+            let hov = !dd_open && is_hovered(hover_pt, rr);
+            fill_rrect(surf, rr, 10.0, if hov { pal.chip_bg } else { pal.card_bg });
+            stroke_rrect(surf, rr, 10.0, if hov { pal.accent.with_alpha(0.45) } else { pal.rim_stroke }, 1.0);
+
+            let ic_r = Rect::new(rr.x + 8.0, rr.y + (rr.h - 20.0) * 0.5, 20.0, 20.0);
+            let mut drew = false;
+            if let Some(ref ic) = s.icon_rgba {
+                if let Some(bmp) = surf.get_or_upload_arc_icon(ic) {
+                    draw_rounded_bitmap(gpu, surf, &bmp, ic_r, 5.0);
+                    drew = true;
+                }
+            }
+            if !drew {
+                fill_rrect(surf, ic_r, 5.0, pal.chip_bg);
+                draw_icon(gpu, surf, if s.is_system { Icon::Bell } else { Icon::Music }, Rect::new(ic_r.x + 4.0, ic_r.y + 4.0, 12.0, 12.0), pal.accent_text, 1.5);
+            }
+
+            let name_x = ic_r.x + 27.0;
+            let name_w = 132.0;
+            if s.peak > 0.01 && !s.muted {
+                fill_circle(surf, name_x + 2.5, rr.y + rr.h * 0.5, 2.5, COLOR_GREEN);
+                draw_text_left(surf, gpu, &s.display_name, Rect::new(name_x + 9.0, rr.y, name_w - 9.0, rr.h), font, 10.6, 600, pal.text_primary);
+            } else {
+                draw_text_left(surf, gpu, &s.display_name, Rect::new(name_x, rr.y, name_w, rr.h), font, 10.6, 550, pal.text_primary);
+            }
+
+            let app_m_r = Rect::new(rr.x + rr.w - 30.0, rr.y + (rr.h - 22.0) * 0.5, 22.0, 22.0);
+            let app_m_hov = !dd_open && is_hovered(hover_pt, app_m_r);
+            if s.muted {
+                fill_rrect(surf, app_m_r, 6.0, COLOR_RED);
+            } else if app_m_hov {
+                fill_rrect(surf, app_m_r, 6.0, pal.text_primary.with_alpha(0.14));
+            }
+            draw_icon(
+                gpu,
+                surf,
+                if s.muted { Icon::VolumeX } else { Icon::Volume2 },
+                Rect::new(app_m_r.x + 4.5, app_m_r.y + 4.5, 13.0, 13.0),
+                if s.muted { on_fg } else if app_m_hov { pal.text_primary } else { pal.text_muted },
+                1.5,
+            );
+
+            let pct_r = Rect::new(app_m_r.x - 40.0, rr.y, 36.0, rr.h);
+            let pct_txt = if s.muted { "Mute".into() } else { format!("{:.0}%", s.volume) };
+            draw_text_right(surf, gpu, &pct_txt, pct_r, "GeistMono", 9.8, 600, if s.muted { COLOR_RED } else { pal.text_secondary });
+
+            let sx = name_x + name_w + 10.0;
+            let sw = (pct_r.x - sx - 10.0).max(70.0);
+            let sbar = Rect::new(sx, rr.y + (rr.h - 5.0) * 0.5, sw, 5.0);
+            fill_rrect(surf, sbar, 2.5, pal.chip_bg);
+            let sfrac = if s.muted { 0.0 } else { (s.volume / 100.0).clamp(0.0, 1.0) };
+            let bar_col = if s.muted { COLOR_RED.with_alpha(0.45) } else { pal.accent };
+            if sfrac > 0.01 {
+                fill_rrect(surf, Rect::new(sbar.x, sbar.y, (sbar.w * sfrac).max(4.0), sbar.h), 2.5, bar_col);
+            }
+            fill_circle(surf, sbar.x + sbar.w * sfrac, sbar.y + 2.5, if hov { 5.2 } else { 4.2 }, pill_fg);
+
+            if !dd_open {
+                hits.actions.push((app_m_r, UiAction::ToggleAppMute(s.key.clone())));
+                hits.actions.push((Rect::new(sbar.x - 4.0, rr.y + 1.0, sbar.w + 8.0, rr.h - 2.0), UiAction::DragAppVolume(s.key.clone(), sbar)));
+            }
+        }
+    } else {
+        let emp = Rect::new(b.x, list_y, b.w, (b.y + b.h - list_y).max(46.0));
+        fill_rrect(surf, emp, 12.0, pal.card_bg);
+        stroke_rrect(surf, emp, 12.0, pal.rim_stroke, 1.0);
+        draw_text_center(surf, gpu, "Play audio in any app to control its volume here", emp, font, 10.6, 500, pal.text_muted);
+    }
+
+    // Floating Liquid Glass Output / Microphone Selector Dropdown Overlay
+    if dd_open {
+        let (list, is_in, anchor_x) = match st.audio_dropdown {
+            AudioDropdown::Output => (&st.telemetry.audio_outputs, false, b.x),
+            AudioDropdown::Input => (&st.telemetry.audio_inputs, true, (b.x + b.w - (half_w + 36.0)).max(b.x)),
+            AudioDropdown::None => return,
+        };
+        let dd_w = (half_w + 36.0).min(b.w);
+        let shown_cnt = list.len().min(5).max(1);
+        let row_dd_h = 28.0;
+        let dd_h = shown_cnt as f32 * row_dd_h + 10.0;
+        let dd_r = Rect::new(anchor_x, b.y + row1_h + 5.0, dd_w, dd_h);
+
+        let panel_bg = if pal.is_light {
+            Rgba::from_u8(248, 248, 252, 246)
+        } else {
+            Rgba::from_u8(18, 18, 24, 246)
+        };
+        fill_rrect(surf, Rect::new(dd_r.x + 2.0, dd_r.y + 4.0, dd_r.w, dd_r.h), 13.0, Rgba::from_u8(0, 0, 0, 110));
+        fill_rrect(surf, dd_r, 12.0, panel_bg);
+        stroke_rrect(surf, dd_r, 12.0, pal.accent.with_alpha(0.55), 1.1);
+
+        if list.is_empty() {
+            draw_text_center(surf, gpu, "No active audio devices", dd_r, font, 10.4, 500, pal.text_muted);
+        } else {
+            for (idx, (id, name, is_def)) in list.iter().take(5).enumerate() {
+                let ir = Rect::new(dd_r.x + 5.0, dd_r.y + 5.0 + idx as f32 * row_dd_h, dd_r.w - 10.0, row_dd_h - 2.0);
+                let hov = is_hovered(hover_pt, ir);
+                if *is_def {
+                    fill_rrect(surf, ir, 8.0, pal.accent.with_alpha(0.18));
+                } else if hov {
+                    fill_rrect(surf, ir, 8.0, pal.chip_bg);
+                }
+                if *is_def {
+                    draw_icon(gpu, surf, Icon::Check, Rect::new(ir.x + 8.0, ir.y + (ir.h - 12.0) * 0.5, 12.0, 12.0), pal.accent_text, 1.8);
+                } else {
+                    fill_circle(surf, ir.x + 14.0, ir.y + ir.h * 0.5, 2.5, pal.text_muted);
+                }
+                draw_text_left(
+                    surf,
+                    gpu,
+                    name,
+                    Rect::new(ir.x + 26.0, ir.y, ir.w - 32.0, ir.h),
+                    font,
+                    10.6,
+                    if *is_def { 650 } else { 500 },
+                    if *is_def { pal.text_primary } else { pal.text_secondary },
+                );
+                let act = if is_in {
+                    UiAction::SelectAudioInput(id.clone())
+                } else {
+                    UiAction::SelectAudioOutput(id.clone())
+                };
+                hits.actions.push((ir, act));
+            }
+        }
+        hits.actions.push((b, UiAction::CloseAudioDropdown));
+    }
 }
 
 /* ==================== 8. NOTIFICATIONS PANEL (REAL ORIGIN ICONS, CLEAN TITLE STYLE, 60-ITEM SCROLL + DELETE) ==================== */
-fn draw_tab_notices(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hits: &mut FrameHits) {
+fn draw_tab_notices(
+    gpu: &GpuCore,
+    surf: &mut WindowSurface,
+    st: &AppState,
+    b: Rect,
+    pal: &ThemePalette,
+    font: &str,
+    hover_pt: Option<(f32, f32)>,
+    hits: &mut FrameHits,
+) {
     let total = st.notices.len();
     let unread = st.notices.iter().filter(|n| n.unread).count();
     let hdr = if total == 0 {
@@ -2244,12 +2999,12 @@ fn draw_tab_notices(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: R
     } else {
         format!("{} notice{}", total, if total == 1 { "" } else { "s" })
     };
-    draw_text_left(surf, gpu, &hdr, Rect::new(b.x + 2.0, b.y, b.w - 170.0, 20.0), font, 11.2, 550, pal.text_secondary);
+    draw_text_left(surf, gpu, &hdr, Rect::new(b.x + 2.0, b.y, b.w - 232.0, 20.0), font, 11.2, 550, pal.text_secondary);
 
     let max_off = total.saturating_sub(3);
     let off = st.notices_scroll.min(max_off);
     if total > 3 {
-        let nav_x = b.x + b.w - 152.0;
+        let nav_x = b.x + b.w - 154.0;
         let up_r = Rect::new(nav_x, b.y, 20.0, 20.0);
         let dn_r = Rect::new(nav_x + 76.0, b.y, 20.0, 20.0);
         fill_rrect(surf, up_r, 6.0, pal.chip_bg);
@@ -2261,9 +3016,20 @@ fn draw_tab_notices(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: R
         hits.actions.push((up_r, UiAction::ScrollNotices(-1)));
         hits.actions.push((dn_r, UiAction::ScrollNotices(1)));
     }
+    if unread > 0 {
+        let mark_right = if total > 3 { b.x + b.w - 162.0 } else { b.x + b.w - 54.0 };
+        let mark_r = Rect::new(mark_right - 64.0, b.y, 64.0, 20.0);
+        let mark_hov = is_hovered(hover_pt, mark_r);
+        if mark_hov {
+            fill_rrect(surf, mark_r, 6.0, pal.chip_bg);
+        }
+        draw_text_center(surf, gpu, "Mark read", mark_r, font, 10.2, 550, if mark_hov { pal.text_primary } else { pal.text_secondary });
+        hits.actions.push((mark_r, UiAction::MarkAllNoticesRead));
+    }
     if total > 0 {
         let clr = Rect::new(b.x + b.w - 48.0, b.y, 48.0, 20.0);
-        draw_text_right(surf, gpu, "Clear", clr, font, 11.0, 500, pal.text_muted);
+        let clr_hov = is_hovered(hover_pt, clr);
+        draw_text_right(surf, gpu, "Clear", clr, font, 11.0, 550, if clr_hov { COLOR_RED } else { pal.text_muted });
         hits.actions.push((clr, UiAction::ClearNotices));
     }
 
@@ -2278,15 +3044,20 @@ fn draw_tab_notices(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: R
     }
 
     let now_ep = now_epoch();
+    let lt_now = LocalTime::now();
+    let now_day_sec = lt_now.hour as i64 * 3600 + lt_now.minute as i64 * 60 + lt_now.second as i64;
     for (slot, n) in st.notices.iter().skip(off).take(3).enumerate() {
         let orig_i = off + slot;
         let nr = Rect::new(b.x, b.y + 26.0 + slot as f32 * 48.0, b.w, 43.0);
-        fill_rrect(surf, nr, 12.0, pal.card_bg);
+        let del_r = Rect::new(nr.x + nr.w - 26.0, nr.y + 4.0, 22.0, 22.0);
+        let del_hov = is_hovered(hover_pt, del_r);
+        let hov = is_hovered(hover_pt, nr) && !del_hov;
+        fill_rrect(surf, nr, 12.0, if hov { pal.chip_bg } else { pal.card_bg });
         stroke_rrect(
             surf,
             nr,
             12.0,
-            if n.unread { pal.accent.with_alpha(0.32) } else { pal.rim_stroke },
+            if hov { pal.accent.with_alpha(0.55) } else if n.unread { pal.accent.with_alpha(0.32) } else { pal.rim_stroke },
             1.0,
         );
 
@@ -2319,14 +3090,25 @@ fn draw_tab_notices(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: R
         }
 
         // 2. Right-side compact controls: [Origin App Pill] [Timestamp] [× Delete]
-        let del_r = Rect::new(nr.x + nr.w - 24.0, nr.y + 6.0, 18.0, 18.0);
-        draw_icon(gpu, surf, Icon::Close, Rect::new(del_r.x + 4.0, del_r.y + 4.0, 10.0, 10.0), pal.text_muted, 1.5);
+        if del_hov {
+            fill_rrect(surf, del_r, 6.0, COLOR_RED.with_alpha(0.18));
+        }
+        draw_icon(gpu, surf, Icon::Close, Rect::new(del_r.x + 6.0, del_r.y + 6.0, 10.0, 10.0), if del_hov { COLOR_RED } else { pal.text_muted }, 1.5);
 
         let ts = if st.settings.notice_clock_time {
-            LocalTime::now().fmt_hhmm_compact(st.settings.time_format_24h)
+            let age = now_ep.saturating_sub(n.timestamp_secs) as i64;
+            let notice_sec = (now_day_sec - age).rem_euclid(86400);
+            let h24 = (notice_sec / 3600) as u16;
+            let m = ((notice_sec % 3600) / 60) as u16;
+            if st.settings.time_format_24h {
+                format!("{:02}:{:02}", h24, m)
+            } else {
+                let h12 = match h24 % 12 { 0 => 12, x => x };
+                format!("{}:{:02}", h12, m)
+            }
         } else {
             let ago = now_ep.saturating_sub(n.timestamp_secs);
-            if ago < 60 { "now".into() } else if ago < 3600 { format!("{}m", ago / 60) } else { format!("{}h", ago / 3600) }
+            if ago < 60 { "now".into() } else if ago < 3600 { format!("{}m", ago / 60) } else if ago < 86400 { format!("{}h", ago / 3600) } else { format!("{}d", ago / 86400) }
         };
         let ts_r = Rect::new(del_r.x - 36.0, nr.y + 6.0, 32.0, 16.0);
         draw_text_right(surf, gpu, &ts, ts_r, "GeistMono", 9.4, 500, pal.text_muted);
@@ -2354,7 +3136,17 @@ fn draw_tab_notices(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: R
 }
 
 /* ==================== 9. AI AGENTS & VISION/CONTROL ASSISTANT PANEL ==================== */
-fn draw_tab_agents(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, time_sec: f32, hits: &mut FrameHits) {
+fn draw_tab_agents(
+    gpu: &GpuCore,
+    surf: &mut WindowSurface,
+    st: &AppState,
+    b: Rect,
+    pal: &ThemePalette,
+    font: &str,
+    time_sec: f32,
+    hover_pt: Option<(f32, f32)>,
+    hits: &mut FrameHits,
+) {
     let pill_bg = if pal.is_light { Rgba::hex(0x111114) } else { Rgba::rgb(255, 255, 255) };
     let pill_fg = if pal.is_light { Rgba::rgb(255, 255, 255) } else { Rgba::hex(0x0c0c0e) };
 
@@ -2362,12 +3154,12 @@ fn draw_tab_agents(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Re
     let sub = st.ai_assistant.sub_tab;
     let tab0 = Rect::new(b.x, b.y, 82.0, 24.0);
     let tab1 = Rect::new(b.x + 88.0, b.y, 104.0, 24.0);
-    fill_rrect(surf, tab0, 12.0, if sub == 0 { pill_bg } else { pal.chip_bg });
+    fill_rrect(surf, tab0, 12.0, if sub == 0 { pill_bg } else if is_hovered(hover_pt, tab0) { pal.text_primary.with_alpha(0.16) } else { pal.chip_bg });
     draw_text_center(surf, gpu, "AI Agent", tab0, font, 10.8, 650, if sub == 0 { pill_fg } else { pal.text_secondary });
     hits.actions.push((tab0, UiAction::SetAgentsSubTab(0)));
 
     let sess_lbl = if st.agents.is_empty() { "CLI Sessions".into() } else { format!("Sessions ({})", st.agents.len()) };
-    fill_rrect(surf, tab1, 12.0, if sub == 1 { pill_bg } else { pal.chip_bg });
+    fill_rrect(surf, tab1, 12.0, if sub == 1 { pill_bg } else if is_hovered(hover_pt, tab1) { pal.text_primary.with_alpha(0.16) } else { pal.chip_bg });
     draw_text_center(surf, gpu, &sess_lbl, tab1, font, 10.8, 600, if sub == 1 { pill_fg } else { pal.text_secondary });
     hits.actions.push((tab1, UiAction::SetAgentsSubTab(1)));
 
@@ -2376,12 +3168,12 @@ fn draw_tab_agents(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Re
         let ctrl = st.settings.ai_control_mode;
         let ask_r = Rect::new(b.x + 206.0, b.y, 84.0, 24.0);
         let ctl_r = Rect::new(b.x + 294.0, b.y, 86.0, 24.0);
-        fill_rrect(surf, ask_r, 12.0, if !ctrl { pal.accent.with_alpha(0.24) } else { pal.chip_bg });
+        fill_rrect(surf, ask_r, 12.0, if !ctrl { pal.accent.with_alpha(0.24) } else if is_hovered(hover_pt, ask_r) { pal.text_primary.with_alpha(0.16) } else { pal.chip_bg });
         if !ctrl { stroke_rrect(surf, ask_r, 12.0, pal.accent, 1.0); }
         draw_text_center(surf, gpu, "Ask Screen", ask_r, font, 10.2, 600, if !ctrl { pal.accent_text } else { pal.text_secondary });
         hits.actions.push((ask_r, UiAction::SetAiControlMode(false)));
 
-        fill_rrect(surf, ctl_r, 12.0, if ctrl { COLOR_AMBER.with_alpha(0.22) } else { pal.chip_bg });
+        fill_rrect(surf, ctl_r, 12.0, if ctrl { COLOR_AMBER.with_alpha(0.22) } else if is_hovered(hover_pt, ctl_r) { pal.text_primary.with_alpha(0.16) } else { pal.chip_bg });
         if ctrl { stroke_rrect(surf, ctl_r, 12.0, COLOR_AMBER, 1.0); }
         draw_text_center(surf, gpu, "Control PC", ctl_r, font, 10.2, 600, if ctrl { COLOR_AMBER } else { pal.text_secondary });
         hits.actions.push((ctl_r, UiAction::SetAiControlMode(true)));
@@ -2390,7 +3182,7 @@ fn draw_tab_agents(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Re
         let has_key = !st.settings.ai_api_key.trim().is_empty()
             || matches!(prov_l.as_str(), "custom" | "9router" | "ollama");
         let cfg_r = Rect::new(b.x + b.w - 112.0, b.y, 112.0, 24.0);
-        fill_rrect(surf, cfg_r, 12.0, if has_key { pal.chip_bg } else { COLOR_RED.with_alpha(0.20) });
+        fill_rrect(surf, cfg_r, 12.0, if !has_key { COLOR_RED.with_alpha(0.20) } else if is_hovered(hover_pt, cfg_r) { pal.text_primary.with_alpha(0.16) } else { pal.chip_bg });
         let cfg_lbl = if has_key {
             let mdl = if st.settings.ai_model.is_empty() { "gpt-4o" } else { st.settings.ai_model.as_str() };
             let short = mdl.rsplit('/').next().unwrap_or(mdl);
@@ -2653,7 +3445,7 @@ fn draw_tab_agents(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Re
 }
 
 /* ==================== 10. TILES PANEL ==================== */
-fn draw_tab_tiles(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, _hits: &mut FrameHits) {
+fn draw_tab_tiles(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hover_pt: Option<(f32, f32)>, _hits: &mut FrameHits) {
     if st.tiles.is_empty() {
         fill_rrect(surf, b, 14.0, pal.card_bg);
         stroke_rrect(surf, b, 14.0, pal.rim_stroke, 1.0);
@@ -2663,43 +3455,71 @@ fn draw_tab_tiles(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rec
     let cw = (b.w - 16.0) / 3.0;
     for (i, tile) in st.tiles.iter().take(6).enumerate() {
         let tr = Rect::new(b.x + (i % 3) as f32 * (cw + 8.0), b.y + (i / 3) as f32 * 76.0, cw, 68.0);
-        fill_rrect(surf, tr, 13.0, pal.card_bg);
-        stroke_rrect(surf, tr, 13.0, pal.rim_stroke, 1.0);
+        let hov = is_hovered(hover_pt, tr);
+        fill_rrect(surf, tr, 13.0, if hov { pal.chip_bg } else { pal.card_bg });
+        stroke_rrect(surf, tr, 13.0, if hov { pal.accent.with_alpha(0.55) } else { pal.rim_stroke }, 1.0);
         draw_text_left(surf, gpu, &tile.title, Rect::new(tr.x + 12.0, tr.y + 9.0, tr.w - 24.0, 16.0), font, 10.8, 600, pal.text_secondary);
         draw_text_left(surf, gpu, &tile.value, Rect::new(tr.x + 12.0, tr.y + 29.0, tr.w - 24.0, 26.0), "GeistMono", 15.0, 700, COLOR_GREEN);
     }
 }
 
 /* ==================== 11. PHONE SHARE QR + PIN SECURITY PANEL ==================== */
-fn draw_tab_phone(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hits: &mut FrameHits) {
+fn draw_tab_phone(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hover_pt: Option<(f32, f32)>, hits: &mut FrameHits) {
     let url = st.phone_deck.phone_server_url.as_deref().unwrap_or("http://127.0.0.1/phone");
     let qr_r = Rect::new(b.x + 2.0, b.y + 4.0, 140.0, 140.0);
     draw_qr_code(surf, qr_r, url);
 
     let tx = b.x + 156.0;
     let tw = b.w - 156.0;
-    draw_text_left(surf, gpu, crate::core::i18n::tr(&st.settings.language, "Send to phone"), Rect::new(tx, b.y + 4.0, tw, 22.0), font, 14.0, 650, pal.text_primary);
-    draw_text_left(surf, gpu, "Scan QR on same Wi-Fi, then enter PIN to pair", Rect::new(tx, b.y + 26.0, tw, 16.0), font, 10.6, 450, pal.text_secondary);
+    let pending = st.phone_deck.pending_pairs.iter().find(|p| p.status == 0);
 
-    // Prominent 6-digit Security PIN card + Regenerate/Lock button!
-    let pin_box = Rect::new(tx, b.y + 48.0, 166.0, 34.0);
+    if let Some(pend) = pending {
+        let req_r = Rect::new(tx, b.y + 2.0, tw, 44.0);
+        fill_rrect(surf, req_r, 11.0, COLOR_GREEN.with_alpha(0.14));
+        stroke_rrect(surf, req_r, 11.0, COLOR_GREEN.with_alpha(0.55), 1.0);
+        draw_text_left(surf, gpu, &format!("Allow {}?", pend.device_name), Rect::new(req_r.x + 10.0, req_r.y + 4.0, req_r.w - 134.0, 18.0), font, 12.0, 650, pal.text_primary);
+        draw_text_left(surf, gpu, &format!("IP {}", pend.peer_ip), Rect::new(req_r.x + 10.0, req_r.y + 22.0, req_r.w - 134.0, 16.0), "GeistMono", 9.6, 500, pal.text_secondary);
+
+        let deny_r = Rect::new(req_r.x + req_r.w - 118.0, req_r.y + 9.0, 52.0, 26.0);
+        let allow_r = Rect::new(req_r.x + req_r.w - 60.0, req_r.y + 9.0, 52.0, 26.0);
+        fill_rrect(surf, deny_r, 13.0, COLOR_RED.with_alpha(0.20));
+        draw_text_center(surf, gpu, "Deny", deny_r, font, 10.2, 600, COLOR_RED);
+        fill_rrect(surf, allow_r, 13.0, COLOR_GREEN);
+        draw_text_center(surf, gpu, "Allow", allow_r, font, 10.4, 700, Rgba::hex(0x0c0c0e));
+        hits.actions.push((deny_r, UiAction::DenyPhonePair(pend.id.clone())));
+        hits.actions.push((allow_r, UiAction::ApprovePhonePair(pend.id.clone())));
+    } else {
+        draw_text_left(surf, gpu, crate::core::i18n::tr(&st.settings.language, "Send to phone"), Rect::new(tx, b.y + 4.0, tw, 22.0), font, 14.0, 650, pal.text_primary);
+        draw_text_left(surf, gpu, "Scan QR on same Wi-Fi, then enter PIN to pair", Rect::new(tx, b.y + 26.0, tw, 16.0), font, 10.6, 450, pal.text_secondary);
+    }
+
+    // Prominent 6-digit Security PIN card with live expiry countdown + New PIN button
+    let pin_rem = st.phone_deck.pin_remaining_secs();
+    let pin_box = Rect::new(tx, b.y + 50.0, 198.0, 34.0);
     fill_rrect(surf, pin_box, 10.0, pal.card_bg);
     stroke_rrect(surf, pin_box, 10.0, pal.accent.with_alpha(0.65), 1.0);
     draw_icon(gpu, surf, Icon::Lock, Rect::new(pin_box.x + 10.0, pin_box.y + 10.0, 14.0, 14.0), pal.accent_text, 1.6);
-    draw_text_left(surf, gpu, "PIN", Rect::new(pin_box.x + 29.0, pin_box.y, 28.0, pin_box.h), font, 10.2, 600, pal.text_muted);
-    draw_text_left(surf, gpu, &st.phone_deck.formatted_pin(), Rect::new(pin_box.x + 58.0, pin_box.y, 102.0, pin_box.h), "GeistMono", 14.5, 700, pal.text_primary);
+    draw_text_left(surf, gpu, "PIN", Rect::new(pin_box.x + 28.0, pin_box.y, 26.0, pin_box.h), font, 10.0, 600, pal.text_muted);
+    draw_text_left(surf, gpu, &st.phone_deck.formatted_pin(), Rect::new(pin_box.x + 56.0, pin_box.y, 92.0, pin_box.h), "GeistMono", 14.2, 700, pal.text_primary);
+    draw_text_right(surf, gpu, &fmt_mmss(pin_rem), Rect::new(pin_box.x + pin_box.w - 46.0, pin_box.y, 38.0, pin_box.h), "GeistMono", 9.6, 550, pal.text_muted);
 
-    let regen = Rect::new(tx + 174.0, b.y + 48.0, 88.0, 34.0);
-    fill_rrect(surf, regen, 10.0, pal.chip_bg);
-    draw_text_center(surf, gpu, "New PIN", regen, font, 10.8, 600, pal.text_primary);
+    let regen = Rect::new(tx + 206.0, b.y + 50.0, (tw - 206.0).max(74.0), 34.0);
+    fill_rrect(surf, regen, 10.0, if is_hovered(hover_pt, regen) { pal.text_primary.with_alpha(0.16) } else { pal.chip_bg });
+    draw_text_center(surf, gpu, "New PIN", regen, font, 10.6, 600, pal.text_primary);
     hits.actions.push((regen, UiAction::RegeneratePhonePin));
 
-    draw_text_left(surf, gpu, url, Rect::new(tx, b.y + 88.0, tw, 16.0), "GeistMono", 10.0, 500, pal.accent_text);
+    let url_r = Rect::new(tx, b.y + 89.0, tw - 54.0, 16.0);
+    draw_text_left(surf, gpu, url, url_r, "GeistMono", 9.8, 500, pal.accent_text);
+    let cp_r = Rect::new(tx + tw - 50.0, b.y + 88.0, 50.0, 18.0);
+    fill_rrect(surf, cp_r, 6.0, if is_hovered(hover_pt, cp_r) { pal.chip_bg } else { pal.card_bg });
+    draw_text_center(surf, gpu, "Copy", cp_r, font, 9.4, 600, pal.text_secondary);
+    hits.actions.push((cp_r, UiAction::CopyPhoneUrl));
+
     draw_text_left(
         surf,
         gpu,
         &format!("{} paired · {} sent · {} received", st.phone_deck.paired_devices.len(), st.phone_deck.sent_count, st.phone_deck.received_count),
-        Rect::new(tx, b.y + 106.0, tw, 16.0),
+        Rect::new(tx, b.y + 108.0, tw, 16.0),
         "GeistMono",
         9.6,
         500,
@@ -2707,7 +3527,7 @@ fn draw_tab_phone(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rec
     );
 
     let clip_btn = Rect::new(tx, b.y + b.h - 30.0, 198.0, 28.0);
-    fill_rrect(surf, clip_btn, 14.0, pal.chip_bg);
+    fill_rrect(surf, clip_btn, 14.0, if is_hovered(hover_pt, clip_btn) { pal.text_primary.with_alpha(0.16) } else { pal.chip_bg });
     draw_icon(gpu, surf, if st.settings.phone_share_copied_text { Icon::Check } else { Icon::Clipboard }, Rect::new(clip_btn.x + 11.0, clip_btn.y + 7.0, 14.0, 14.0), if st.settings.phone_share_copied_text { COLOR_GREEN } else { pal.text_muted }, 1.6);
     draw_text_left(surf, gpu, if st.settings.phone_share_copied_text { "Share copied text: On" } else { "Share copied text: Off" }, Rect::new(clip_btn.x + 30.0, clip_btn.y, clip_btn.w - 36.0, clip_btn.h), font, 10.6, 550, pal.text_primary);
     hits.actions.push((clip_btn, UiAction::TogglePhoneClipShare));
@@ -2819,10 +3639,22 @@ fn draw_tab_web(
         let badge_col = parse_hex_color(&pin.color, &pin.url);
         let bsz = (ch - 18.0).clamp(24.0, 32.0);
         let br = Rect::new(wr.x + 10.0, wr.y + (wr.h - bsz) * 0.5, bsz, bsz);
-        fill_rrect(surf, br, 8.5, badge_col.with_alpha(0.22));
-        stroke_rrect(surf, br, 8.5, badge_col.with_alpha(0.65), 1.0);
-        let initial = pin.title.trim().chars().next().unwrap_or('W').to_ascii_uppercase().to_string();
-        draw_text_center(surf, gpu, &initial, br, font, 12.5, 700, badge_col);
+        let mut drew_fav = false;
+        if let Some(fav_data) = crate::integrations::app_icons::get_cached_favicon(&pin.url) {
+            if let Some(bmp) = surf.get_or_upload_arc_icon(&fav_data) {
+                fill_rrect(surf, br, 8.5, pal.chip_bg);
+                stroke_rrect(surf, br, 8.5, badge_col.with_alpha(0.42), 1.0);
+                let pad_ic = Rect::new(br.x + 3.0, br.y + 3.0, (br.w - 6.0).max(8.0), (br.h - 6.0).max(8.0));
+                draw_rounded_bitmap(gpu, surf, &bmp, pad_ic, 5.5);
+                drew_fav = true;
+            }
+        }
+        if !drew_fav {
+            fill_rrect(surf, br, 8.5, badge_col.with_alpha(0.22));
+            stroke_rrect(surf, br, 8.5, badge_col.with_alpha(0.65), 1.0);
+            let initial = pin.title.trim().chars().next().unwrap_or('W').to_ascii_uppercase().to_string();
+            draw_text_center(surf, gpu, &initial, br, font, 12.5, 700, badge_col);
+        }
 
         let tx = br.x + bsz + 9.0;
         let tw = (wr.w - (tx - wr.x) - if st.web_edit_mode { 46.0 } else { 10.0 }).max(40.0);
@@ -2854,7 +3686,7 @@ fn draw_tab_web(
 }
 
 /* ==================== 13. STREAM CHAT PANEL ==================== */
-fn draw_tab_chat(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hits: &mut FrameHits) {
+fn draw_tab_chat(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hover_pt: Option<(f32, f32)>, hits: &mut FrameHits) {
     let hdr = if st.settings.chat_twitch.is_empty() {
         "Set a Twitch or YouTube channel in Settings > Streaming".to_string()
     } else {
@@ -2862,7 +3694,8 @@ fn draw_tab_chat(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect
     };
     draw_text_left(surf, gpu, &hdr, Rect::new(b.x, b.y, b.w - 118.0, 22.0), font, 11.2, 550, pal.text_secondary);
     let drw = Rect::new(b.x + b.w - 112.0, b.y, 112.0, 24.0);
-    fill_rrect(surf, drw, 12.0, if st.settings.chat_overlay { Rgba::rgb(255, 255, 255) } else { pal.chip_bg });
+    let drw_hov = is_hovered(hover_pt, drw);
+    fill_rrect(surf, drw, 12.0, if st.settings.chat_overlay { Rgba::rgb(255, 255, 255) } else if drw_hov { pal.text_primary.with_alpha(0.16) } else { pal.chip_bg });
     draw_text_center(surf, gpu, if st.settings.chat_overlay { "Hide drawer" } else { "Show drawer" }, drw, font, 10.5, 600, if st.settings.chat_overlay { Rgba::hex(0x0c0c0e) } else { pal.text_primary });
     hits.actions.push((drw, UiAction::ToggleChatDrawer));
 
@@ -2881,7 +3714,7 @@ fn draw_tab_chat(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect
 }
 
 /* ==================== 14. PC DECK PANEL (EXACT MATCH TO store_04 + LIVE PIN SECURITY) ==================== */
-fn draw_tab_deck(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hits: &mut FrameHits) {
+fn draw_tab_deck(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect, pal: &ThemePalette, font: &str, hover_pt: Option<(f32, f32)>, hits: &mut FrameHits) {
     let url = st.phone_deck.deck_server_url.as_deref().unwrap_or("http://127.0.0.1/deck");
     let pill_bg = if pal.is_light { Rgba::hex(0x111114) } else { Rgba::rgb(255, 255, 255) };
     let pill_fg = if pal.is_light { Rgba::rgb(255, 255, 255) } else { Rgba::hex(0x0c0c0e) };
@@ -2922,7 +3755,7 @@ fn draw_tab_deck(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect
 
         // Bottom pill buttons: dark "⏻ Turn off" + white "+ Add phone" + subtle "New PIN" (store_04!)
         let off = Rect::new(b.x + 2.0, b.y + b.h - 32.0, 92.0, 30.0);
-        fill_rrect(surf, off, 15.0, pal.chip_bg);
+        fill_rrect(surf, off, 15.0, if is_hovered(hover_pt, off) { pal.text_primary.with_alpha(0.16) } else { pal.chip_bg });
         draw_icon(gpu, surf, Icon::Power, Rect::new(off.x + 11.0, off.y + 8.0, 14.0, 14.0), pal.text_secondary, 1.6);
         draw_text_left(surf, gpu, "Turn off", Rect::new(off.x + 29.0, off.y, off.w - 34.0, off.h), font, 11.0, 550, pal.text_primary);
         hits.actions.push((off, UiAction::ToggleDeck));
@@ -2934,9 +3767,10 @@ fn draw_tab_deck(gpu: &GpuCore, surf: &mut WindowSurface, st: &AppState, b: Rect
         hits.actions.push((add, UiAction::SelectTab(CardPanel::Phone)));
 
         let new_pin = Rect::new(b.x + 222.0, b.y + b.h - 32.0, 82.0, 30.0);
-        fill_rrect(surf, new_pin, 15.0, pal.chip_bg);
+        fill_rrect(surf, new_pin, 15.0, if is_hovered(hover_pt, new_pin) { pal.text_primary.with_alpha(0.16) } else { pal.chip_bg });
         draw_text_center(surf, gpu, "New PIN", new_pin, font, 10.8, 550, pal.text_secondary);
         hits.actions.push((new_pin, UiAction::RegeneratePhonePin));
+        let _ = hover_pt;
     } else {
         fill_rrect(surf, b, 14.0, pal.card_bg);
         stroke_rrect(surf, b, 14.0, pal.rim_stroke, 1.0);

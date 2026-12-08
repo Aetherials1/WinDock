@@ -882,6 +882,232 @@ pub fn send_terminal_escape(hwnd_raw: isize) -> bool {
 
 /// Passively discovers recently active local Antigravity, Claude Code & Codex sessions
 /// (scans ALL brain folders sorted by most-recent mtime every 4s - never misses active sessions!)
+pub struct AgyTranscriptSnapshot {
+    pub tool_label: String,
+    pub detail: String,
+    pub status: AgentStatus,
+    pub last_messages: Vec<(String, String)>,
+    pub files_edited: u32,
+    pub files_read: u32,
+    pub commands_run: u32,
+    pub searches: u32,
+}
+
+fn summarize_tool_call(name: &str, args: &serde_json::Value) -> (String, String, Option<AgentStatus>) {
+    let low = name.to_ascii_lowercase();
+    let basename = |p: &str| -> String {
+        Path::new(p)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.to_string())
+    };
+    if low == "update_focus" {
+        let f = args.get("focus").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !f.is_empty() {
+            return ("Focus".into(), f.chars().take(64).collect(), Some(AgentStatus::Working));
+        }
+    }
+    if low == "update_steps" {
+        if let Some(arr) = args.get("steps").and_then(|v| v.as_array()) {
+            let total = arr.len();
+            let done = arr.iter().filter(|s| s.get("status").and_then(|x| x.as_str()) == Some("done")).count();
+            if let Some(cur) = arr.iter().find(|s| s.get("status").and_then(|x| x.as_str()) == Some("in_progress")) {
+                let title = cur.get("title").and_then(|x| x.as_str()).unwrap_or("Working");
+                return (
+                    format!("Step {}/{}", (done + 1).min(total.max(1)), total.max(1)),
+                    title.chars().take(54).collect(),
+                    Some(AgentStatus::Working),
+                );
+            }
+        }
+    }
+    if low.contains("ask_question") {
+        let q = args
+            .pointer("/questions/0/question")
+            .and_then(|x| x.as_str())
+            .unwrap_or("Waiting for your answer");
+        return ("Asking".into(), q.chars().take(54).collect(), Some(AgentStatus::Waiting));
+    }
+    if low == "enter_plan_mode" {
+        return ("Planning".into(), "Reviewing plan & next steps".into(), Some(AgentStatus::Working));
+    }
+    if low == "exit_plan_mode" {
+        return ("Executing".into(), "Starting plan execution".into(), Some(AgentStatus::Working));
+    }
+    if low.contains("edit_file") || low.contains("write_file") {
+        let p = args.get("Path").or_else(|| args.get("path")).and_then(|v| v.as_str()).unwrap_or("");
+        let lbl = if low.contains("write") { "Writing" } else { "Editing" };
+        let det = if p.is_empty() { lbl.into() } else { format!("{} {}", lbl, basename(p)) };
+        return (lbl.into(), det, Some(AgentStatus::Working));
+    }
+    if low.contains("read_file") {
+        let p = args.get("Path").or_else(|| args.get("path")).and_then(|v| v.as_str()).unwrap_or("");
+        let det = if p.is_empty() { "Reading file".into() } else { format!("Reading {}", basename(p)) };
+        return ("Reading".into(), det, Some(AgentStatus::Working));
+    }
+    if low.contains("run_command") {
+        let s = args
+            .get("toolSummary")
+            .and_then(|v| v.as_str())
+            .filter(|x| !x.trim().is_empty())
+            .map(|x| x.to_string())
+            .or_else(|| {
+                args.get("CommandLine")
+                    .and_then(|v| v.as_str())
+                    .map(|c| c.lines().next().unwrap_or(c).trim().chars().take(36).collect())
+            })
+            .unwrap_or_else(|| "Running command".into());
+        return ("Running".into(), s, Some(AgentStatus::Working));
+    }
+    if low.contains("search_web") {
+        let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("web");
+        return ("Web".into(), format!("Searching {}", q.chars().take(42).collect::<String>()), Some(AgentStatus::Working));
+    }
+    if low.contains("invoke_subagent") {
+        let r = args.get("Role").and_then(|v| v.as_str()).unwrap_or("Subagent");
+        return ("Subagent".into(), format!("Running {}", r), Some(AgentStatus::Working));
+    }
+    let (lbl, _) = classify_tool(name);
+    let clean_lbl = if lbl.is_empty() { "Working".to_string() } else { lbl.to_string() };
+    let det = extract_tool_detail(args, &clean_lbl).unwrap_or_else(|| clean_lbl.clone());
+    (clean_lbl, det, None)
+}
+
+/// Parses only the last 48 KB of an Antigravity `transcript.jsonl` to extract live verbose focus/tool activity.
+pub fn parse_antigravity_transcript_tail(path: &str, active_now: bool) -> AgyTranscriptSnapshot {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut snap = AgyTranscriptSnapshot {
+        tool_label: if active_now { "Working".into() } else { String::new() },
+        detail: if active_now { "Active conversation".into() } else { "Ready for you".into() },
+        status: if active_now { AgentStatus::Working } else { AgentStatus::Listening },
+        last_messages: Vec::new(),
+        files_edited: 0,
+        files_read: 0,
+        commands_run: 0,
+        searches: 0,
+    };
+    let Ok(mut f) = fs::File::open(path) else {
+        return snap;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return snap;
+    }
+    let start = len.saturating_sub(49_152);
+    if start > 0 && f.seek(SeekFrom::Start(start)).is_err() {
+        return snap;
+    }
+    let mut buf = Vec::with_capacity((len - start).min(49_152) as usize);
+    if f.read_to_end(&mut buf).is_err() {
+        return snap;
+    }
+    let raw = String::from_utf8_lossy(&buf);
+    let mut msgs: Vec<(String, String)> = Vec::new();
+    let mut latest_tool: Option<(String, String, Option<AgentStatus>)> = None;
+    let mut latest_think: Option<String> = None;
+
+    for line in raw.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let role = v
+            .get("role")
+            .or_else(|| v.pointer("/message/role"))
+            .or_else(|| v.get("type"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        let source = v.get("source").and_then(|x| x.as_str()).unwrap_or("");
+
+        if let Some(tcs) = v.get("tool_calls").and_then(|x| x.as_array()) {
+            for tc in tcs {
+                let tname = tc.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                let (_, bucket) = classify_tool(tname);
+                match bucket {
+                    "edit" => snap.files_edited += 1,
+                    "read" => snap.files_read += 1,
+                    "cmd" => snap.commands_run += 1,
+                    "search" | "web" => snap.searches += 1,
+                    _ => {}
+                }
+                let args = tc.get("args").or_else(|| tc.get("arguments")).unwrap_or(&serde_json::Value::Null);
+                let parsed = summarize_tool_call(tname, args);
+                if !parsed.1.is_empty() {
+                    latest_tool = Some(parsed);
+                }
+            }
+        }
+
+        if let Some(think) = v.get("thinking").and_then(|x| x.as_str()) {
+            let first_sent: String = think
+                .trim()
+                .replace('\n', " ")
+                .split(". ")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(64)
+                .collect();
+            if !first_sent.is_empty() {
+                latest_think = Some(first_sent);
+            }
+        }
+
+        let text = v
+            .get("text")
+            .or_else(|| v.get("content"))
+            .or_else(|| v.pointer("/message/content"))
+            .and_then(|x| {
+                if let Some(s) = x.as_str() {
+                    Some(s.to_string())
+                } else if let Some(arr) = x.as_array() {
+                    arr.iter()
+                        .find_map(|item| item.get("text").and_then(|t| t.as_str()))
+                        .map(|s| s.to_string())
+                } else {
+                    None
+                }
+            });
+        if let Some(t) = text {
+            let clean = t.trim().replace('\n', " ");
+            if !clean.is_empty() && !clean.starts_with("Created At:") {
+                let lbl = if role.eq_ignore_ascii_case("user")
+                    || role.eq_ignore_ascii_case("human")
+                    || source.eq_ignore_ascii_case("USER")
+                {
+                    "You"
+                } else {
+                    "Agent"
+                };
+                msgs.push((lbl.to_string(), clean.chars().take(120).collect()));
+                if msgs.len() > 4 {
+                    msgs.remove(0);
+                }
+            }
+        }
+    }
+
+    snap.last_messages = msgs;
+    if active_now {
+        if let Some((lbl, det, st_opt)) = latest_tool {
+            snap.tool_label = lbl;
+            snap.detail = det;
+            if let Some(st_v) = st_opt {
+                snap.status = st_v;
+            }
+        } else if let Some(th) = latest_think {
+            snap.tool_label = "Thinking".into();
+            snap.detail = th;
+            snap.status = AgentStatus::Working;
+        } else if let Some((_, last_m)) = snap.last_messages.last() {
+            snap.detail = last_m.chars().take(54).collect();
+        }
+    } else if let Some((_, last_m)) = snap.last_messages.last() {
+        snap.detail = last_m.chars().take(54).collect();
+    }
+    snap
+}
+
 pub fn spawn_agent_session_scanner(state: SharedState) {
     thread::Builder::new()
         .name("np-agent-scan".into())
@@ -889,10 +1115,11 @@ pub fn spawn_agent_session_scanner(state: SharedState) {
             let agy_brain = home_dir().join(".gemini").join("antigravity").join("brain");
             let claude_sessions = home_dir().join(".claude").join("sessions");
             let codex_sessions = home_dir().join(".codex").join("sessions");
-            let mut seen_mtimes: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+            let mut seen_sigs: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
             loop {
                 let enabled = state.read().map(|s| s.settings.agents_enabled).unwrap_or(false);
                 let mut changed = false;
+                let mut any_recent = false;
                 if enabled {
                     let now_s = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -901,7 +1128,7 @@ pub fn spawn_agent_session_scanner(state: SharedState) {
 
                     // 1. Scan ALL Antigravity brain transcripts and sort by most-recent mtime descending!
                     if let Ok(entries) = fs::read_dir(&agy_brain) {
-                        let mut recent: Vec<(u64, PathBuf, String)> = Vec::new();
+                        let mut recent: Vec<(u64, u64, PathBuf, String)> = Vec::new();
                         for e in entries.flatten() {
                             let p = e.path().join(".system_generated").join("logs").join("transcript.jsonl");
                             let Ok(meta) = fs::metadata(&p) else { continue };
@@ -909,37 +1136,24 @@ pub fn spawn_agent_session_scanner(state: SharedState) {
                             let mt = mtime.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                             if now_s.saturating_sub(mt) < 1800 {
                                 let cid = e.file_name().to_string_lossy().into_owned();
-                                recent.push((mt, p, cid));
+                                recent.push((mt, meta.len(), p, cid));
                             }
                         }
-                        recent.sort_by(|a, b| b.0.cmp(&a.0));
-                        for (mt, p, cid) in recent.into_iter().take(6) {
-                            let active_now = now_s.saturating_sub(mt) < 30;
-                            let prev_mt = seen_mtimes.get(&cid).copied().unwrap_or(0);
-                            if prev_mt == mt && !active_now {
-                                // Unchanged & already idle - skip disk read and state lock completely!
+                        recent.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                        for (mt, fsize, p, cid) in recent.into_iter().take(6) {
+                            let active_now = now_s.saturating_sub(mt) < 35;
+                            if now_s.saturating_sub(mt) < 90 {
+                                any_recent = true;
+                            }
+                            let sig = (mt, fsize);
+                            if seen_sigs.get(&cid).copied() == Some(sig) && !active_now {
                                 continue;
                             }
+                            seen_sigs.insert(cid.clone(), sig);
                             let short_id: String = cid.chars().take(8).collect();
                             let short_title_id: String = cid.chars().take(6).collect();
-                            let tail_msgs = if prev_mt != mt {
-                                seen_mtimes.insert(cid.clone(), mt);
-                                read_transcript_tail(&p.to_string_lossy())
-                            } else {
-                                Vec::new()
-                            };
+                            let snap = parse_antigravity_transcript_tail(&p.to_string_lossy(), active_now);
                             let hwnd = find_agent_window_hwnd("antigravity", "Antigravity", &state);
-                            let preview_detail = tail_msgs
-                                .last()
-                                .map(|(_, txt)| txt.chars().take(48).collect::<String>())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| {
-                                    if active_now {
-                                        "Active conversation".into()
-                                    } else {
-                                        "Ready for you".into()
-                                    }
-                                });
                             if let Ok(mut st) = state.write() {
                                 let session_id = format!("agy-{}", short_id);
                                 let mut updated_ex = false;
@@ -947,12 +1161,17 @@ pub fn spawn_agent_session_scanner(state: SharedState) {
                                     if hwnd != 0 {
                                         ex.window_hwnd = hwnd;
                                     }
-                                    if ex.updated_epoch < mt as i64 {
-                                        ex.status = if active_now { AgentStatus::Working } else { AgentStatus::Listening };
-                                        ex.detail = preview_detail;
+                                    if ex.updated_epoch < mt as i64 || ex.detail != snap.detail || ex.status != snap.status {
+                                        ex.status = snap.status;
+                                        ex.tool_label = snap.tool_label;
+                                        ex.detail = snap.detail;
                                         ex.updated_epoch = mt as i64;
-                                        if !tail_msgs.is_empty() {
-                                            ex.last_messages = tail_msgs;
+                                        ex.files_edited = snap.files_edited;
+                                        ex.files_read = snap.files_read;
+                                        ex.commands_run = snap.commands_run;
+                                        ex.searches = snap.searches;
+                                        if !snap.last_messages.is_empty() {
+                                            ex.last_messages = snap.last_messages;
                                         }
                                         updated_ex = true;
                                     }
@@ -964,16 +1183,16 @@ pub fn spawn_agent_session_scanner(state: SharedState) {
                                             kind: "antigravity".into(),
                                             name: "Antigravity".into(),
                                             title: format!("Antigravity · {}", short_title_id),
-                                            status: if active_now { AgentStatus::Working } else { AgentStatus::Listening },
-                                            tool_label: if active_now { "Working".into() } else { String::new() },
-                                            detail: preview_detail,
+                                            status: snap.status,
+                                            tool_label: snap.tool_label,
+                                            detail: snap.detail,
                                             cwd: String::new(),
                                             transcript_path: Some(p.to_string_lossy().into_owned()),
-                                            last_messages: tail_msgs,
-                                            files_edited: 0,
-                                            files_read: 0,
-                                            commands_run: 0,
-                                            searches: 0,
+                                            last_messages: snap.last_messages,
+                                            files_edited: snap.files_edited,
+                                            files_read: snap.files_read,
+                                            commands_run: snap.commands_run,
+                                            searches: snap.searches,
                                             web_lookups: 0,
                                             updated_epoch: mt as i64,
                                             window_hwnd: hwnd,
@@ -1064,7 +1283,7 @@ pub fn spawn_agent_session_scanner(state: SharedState) {
                 if changed {
                     notify_ui_wakeup();
                 }
-                thread::sleep(Duration::from_secs(4));
+                thread::sleep(Duration::from_millis(if any_recent { 1500 } else { 4000 }));
             }
         })
         .ok();

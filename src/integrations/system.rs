@@ -29,7 +29,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    eCapture, eConsole, eRender, AudioSessionStateExpired, EDataFlow, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -55,8 +57,9 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, GetSystemTimes, OpenProcess,
+    QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -65,11 +68,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, ShellExecuteW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-    PostMessageW, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, GWL_STYLE, MB_ICONASTERISK,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_TOOLWINDOW, WS_VISIBLE,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowW, GetCursorPos,
+    GetForegroundWindow, GetLastActivePopup, GetSystemMetrics, GetWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, PostMessageW, SetForegroundWindow, ShowWindow, SwitchToThisWindow, ASFW_ANY,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, MB_ICONASTERISK, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_VISIBLE,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -873,25 +878,74 @@ pub fn minimize_all_windows() {
 pub fn focus_window(hwnd_raw: isize) {
     unsafe {
         let hwnd = HWND(hwnd_raw as _);
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let target = {
+            let pop = GetLastActivePopup(hwnd);
+            if pop.is_invalid() || !IsWindowVisible(pop).as_bool() { hwnd } else { pop }
+        };
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        let _ = SetForegroundWindow(hwnd);
+        let cur_tid = GetCurrentThreadId();
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.is_invalid() { GetWindowThreadProcessId(fg, None) } else { 0 };
+        let target_tid = GetWindowThreadProcessId(target, None);
+
+        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if GetForegroundWindow() != target {
+            SwitchToThisWindow(target, true);
+        }
+
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
     }
 }
 
 pub fn toggle_focus_or_minimize_window(hwnd_raw: isize) {
     unsafe {
         let hwnd = HWND(hwnd_raw as _);
-        if GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        if (fg == hwnd || GetLastActivePopup(hwnd) == fg) && !IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         } else {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(hwnd);
+            focus_window(hwnd_raw);
         }
     }
+}
+
+/// Focuses the first open top-level window matching `app_name` (used when clicking notifications).
+pub fn focus_window_by_app_name(app_name: &str) -> bool {
+    let needle = app_name.trim().to_ascii_lowercase();
+    if needle.is_empty() || needle == "windock" || needle == "windows" {
+        return false;
+    }
+    let wins = enumerate_open_windows();
+    if let Some(w) = wins.iter().find(|w| {
+        let p = w.process_name.trim_end_matches(".exe").to_ascii_lowercase();
+        let t = w.title.to_ascii_lowercase();
+        p == needle || p.contains(&needle) || needle.contains(&p) || t.contains(&needle)
+    }) {
+        focus_window(w.hwnd);
+        return true;
+    }
+    false
 }
 
 /// Authentic Windows taskbar click: single window toggles focus/minimize; grouped multi-window app cycles windows!
@@ -1661,11 +1715,10 @@ fn read_dwm_frames_displayed() -> Option<u64> {
     }
 }
 
-/// Enumerates real active Windows playback audio devices `(device_id, friendly_name, is_default)`
-pub fn list_audio_outputs(enm: &IMMDeviceEnumerator) -> Vec<(String, String, bool)> {
+fn list_audio_endpoints(enm: &IMMDeviceEnumerator, flow: EDataFlow) -> Vec<(String, String, bool)> {
     unsafe {
         let default_id = enm
-            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .GetDefaultAudioEndpoint(flow, eConsole)
             .ok()
             .and_then(|d| d.GetId().ok())
             .map(|p| {
@@ -1675,7 +1728,7 @@ pub fn list_audio_outputs(enm: &IMMDeviceEnumerator) -> Vec<(String, String, boo
             })
             .unwrap_or_default();
 
-        let Ok(col) = enm.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+        let Ok(col) = enm.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else {
             return Vec::new();
         };
         let count = col.GetCount().unwrap_or(0);
@@ -1701,12 +1754,276 @@ pub fn list_audio_outputs(enm: &IMMDeviceEnumerator) -> Vec<(String, String, boo
                     CoTaskMemFree(Some(pw.0 as _));
                     Some(s)
                 })
-                .unwrap_or_else(|| "Audio Output".into());
+                .unwrap_or_else(|| "Audio Device".into());
             let is_def = !default_id.is_empty() && id == default_id;
             out.push((id, name, is_def));
         }
         out
     }
+}
+
+/// Enumerates real active Windows playback audio devices `(device_id, friendly_name, is_default)`
+pub fn list_audio_outputs(enm: &IMMDeviceEnumerator) -> Vec<(String, String, bool)> {
+    list_audio_endpoints(enm, eRender)
+}
+
+/// Enumerates real active Windows microphone/input audio devices `(device_id, friendly_name, is_default)`
+pub fn list_audio_inputs(enm: &IMMDeviceEnumerator) -> Vec<(String, String, bool)> {
+    list_audio_endpoints(enm, eCapture)
+}
+
+/// Selects a specific audio output or input device as default immediately.
+pub fn select_audio_endpoint(state: &SharedState, device_id: String, is_input: bool) {
+    let mut picked_name: Option<String> = None;
+    if let Ok(mut st) = state.write() {
+        let list = if is_input {
+            &mut st.telemetry.audio_inputs
+        } else {
+            &mut st.telemetry.audio_outputs
+        };
+        for (id, name, def) in list.iter_mut() {
+            *def = *id == device_id;
+            if *def {
+                picked_name = Some(name.clone());
+            }
+        }
+        st.audio_dropdown = crate::core::state::AudioDropdown::None;
+        st.mark_dirty(crate::core::state::DIRTY_ISLAND);
+    }
+    let st_c = state.clone();
+    thread::spawn(move || {
+        if set_default_audio_endpoint(&device_id) {
+            if let Some(name) = picked_name {
+                if let Ok(mut st) = st_c.write() {
+                    st.push_hud(
+                        if is_input { HudKind::MicLive } else { HudKind::DeviceConnected },
+                        if is_input { "Microphone input" } else { "Audio output" },
+                        name,
+                        None,
+                        None,
+                        2000,
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Cycles to the next active Windows microphone input device and fires a live HUD!
+pub fn cycle_audio_input(state: &SharedState) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return;
+        };
+        let ins = list_audio_inputs(&enm);
+        if ins.len() < 2 {
+            if let Ok(mut st) = state.write() {
+                let cur = ins.first().map(|(_, n, _)| n.clone()).unwrap_or_else(|| "Default Mic".into());
+                st.push_hud(HudKind::MicLive, "Microphone input", cur, None, None, 2000);
+            }
+            return;
+        }
+        let cur_idx = ins.iter().position(|(_, _, is_def)| *is_def).unwrap_or(0);
+        let (next_id, next_name, _) = &ins[(cur_idx + 1) % ins.len()];
+        if set_default_audio_endpoint(next_id) {
+            if let Ok(mut st) = state.write() {
+                st.push_hud(HudKind::MicLive, "Microphone input", next_name.clone(), None, None, 2400);
+            }
+        }
+    }
+}
+
+fn friendly_audio_app_name(proc_name: &str, raw_display: &str) -> String {
+    let clean = proc_name.trim_end_matches(".exe").trim();
+    if !clean.is_empty() {
+        let low = clean.to_ascii_lowercase();
+        if low == "chrome" { return "Chrome".into(); }
+        if low == "msedge" { return "Edge".into(); }
+        if low == "firefox" { return "Firefox".into(); }
+        if low == "spotify" { return "Spotify".into(); }
+        if low == "discord" { return "Discord".into(); }
+        if low == "obs64" { return "OBS Studio".into(); }
+        if low == "vlc" { return "VLC".into(); }
+        if low == "steam" || low == "steamwebhelper" { return "Steam".into(); }
+        let mut chs = clean.chars();
+        if let Some(first) = chs.next() {
+            return first.to_uppercase().collect::<String>() + chs.as_str();
+        }
+    }
+    let trimmed = raw_display.trim();
+    if trimmed.is_empty() || trimmed.starts_with('@') {
+        "Audio App".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Enumerates all per-app WASAPI audio playback sessions on the default render endpoint.
+pub fn enumerate_audio_sessions(enm: &IMMDeviceEnumerator) -> Vec<crate::core::state::AudioSessionItem> {
+    use windows::core::Interface;
+    unsafe {
+        let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return Vec::new();
+        };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return Vec::new();
+        };
+        let Ok(se) = mgr.GetSessionEnumerator() else {
+            return Vec::new();
+        };
+        let count = se.GetCount().unwrap_or(0);
+        let mut grouped: HashMap<String, crate::core::state::AudioSessionItem> = HashMap::new();
+
+        for i in 0..count {
+            let Ok(ctrl) = se.GetSession(i) else { continue };
+            if ctrl.GetState().ok() == Some(AudioSessionStateExpired) {
+                continue;
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            let is_sys = ctrl2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK;
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            let (proc_name, exe_path) = if is_sys {
+                (String::new(), String::new())
+            } else {
+                process_info_for_pid(pid)
+            };
+            if proc_name.eq_ignore_ascii_case("windock.exe") {
+                continue;
+            }
+            let raw_disp = ctrl2
+                .GetDisplayName()
+                .ok()
+                .map(|pw| {
+                    let s = pw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pw.0 as _));
+                    s
+                })
+                .unwrap_or_default();
+
+            let key = if is_sys {
+                "system_sounds".to_string()
+            } else if !proc_name.is_empty() {
+                proc_name.to_ascii_lowercase()
+            } else {
+                format!("pid:{}", pid)
+            };
+
+            let Ok(sv) = ctrl.cast::<ISimpleAudioVolume>() else { continue };
+            let volume = (sv.GetMasterVolume().unwrap_or(1.0) * 100.0).clamp(0.0, 100.0);
+            let muted = sv.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let peak = ctrl
+                .cast::<IAudioMeterInformation>()
+                .ok()
+                .and_then(|m| m.GetPeakValue().ok())
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+
+            if let Some(existing) = grouped.get_mut(&key) {
+                existing.peak = existing.peak.max(peak);
+                if peak > 0.01 {
+                    existing.volume = volume;
+                    existing.muted = muted;
+                }
+                continue;
+            }
+
+            let display_name = if is_sys {
+                "System Sounds".to_string()
+            } else {
+                friendly_audio_app_name(&proc_name, &raw_disp)
+            };
+            let hint = if exe_path.is_empty() { None } else { Some(exe_path.as_str()) };
+            let icon_rgba = if is_sys {
+                None
+            } else {
+                crate::integrations::app_icons::resolve_app_icon(&display_name, hint)
+            };
+            grouped.insert(
+                key.clone(),
+                crate::core::state::AudioSessionItem {
+                    pid,
+                    key,
+                    display_name,
+                    exe_path,
+                    icon_rgba,
+                    volume,
+                    muted,
+                    peak,
+                    is_system: is_sys,
+                },
+            );
+        }
+
+        let mut list: Vec<_> = grouped.into_values().collect();
+        list.sort_by(|a, b| {
+            a.is_system
+                .cmp(&b.is_system)
+                .then_with(|| (b.peak > 0.01).cmp(&(a.peak > 0.01)))
+                .then_with(|| b.peak.total_cmp(&a.peak))
+                .then_with(|| a.display_name.to_ascii_lowercase().cmp(&b.display_name.to_ascii_lowercase()))
+        });
+        list
+    }
+}
+
+fn with_matching_audio_sessions(app_key: &str, mut f: impl FnMut(&ISimpleAudioVolume)) {
+    use windows::core::Interface;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enm) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return;
+        };
+        let Ok(dev) = enm.GetDefaultAudioEndpoint(eRender, eConsole) else { return };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return };
+        let Ok(se) = mgr.GetSessionEnumerator() else { return };
+        let count = se.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = se.GetSession(i) else { continue };
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            let is_sys = ctrl2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK;
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            let key = if is_sys {
+                "system_sounds".to_string()
+            } else {
+                let (proc_name, _) = process_info_for_pid(pid);
+                if !proc_name.is_empty() {
+                    proc_name.to_ascii_lowercase()
+                } else {
+                    format!("pid:{}", pid)
+                }
+            };
+            if key == app_key {
+                if let Ok(sv) = ctrl.cast::<ISimpleAudioVolume>() {
+                    f(&sv);
+                }
+            }
+        }
+    }
+}
+
+pub fn set_app_session_volume(app_key: &str, vol_0_100: f32) {
+    let scalar = (vol_0_100 / 100.0).clamp(0.0, 1.0);
+    with_matching_audio_sessions(app_key, |sv| unsafe {
+        let _ = sv.SetMasterVolume(scalar, std::ptr::null());
+    });
+}
+
+pub fn toggle_app_session_mute(app_key: &str) -> Option<bool> {
+    let mut new_mute: Option<bool> = None;
+    with_matching_audio_sessions(app_key, |sv| unsafe {
+        let target = match new_mute {
+            Some(m) => m,
+            None => {
+                let cur = sv.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                let next = !cur;
+                new_mute = Some(next);
+                next
+            }
+        };
+        let _ = sv.SetMute(target, std::ptr::null());
+    });
+    new_mute
 }
 
 /// Switches Windows default audio output device natively via `IPolicyConfig` COM interface!
@@ -1848,6 +2165,7 @@ impl ToastMirrorWatcher {
                     .replace("&lt;", "<")
                     .replace("&gt;", ">")
                     .replace("&quot;", "\"")
+                    .replace("&apos;", "'")
                     .replace("&#39;", "'")
                     .trim()
                     .to_string();
@@ -1857,9 +2175,13 @@ impl ToastMirrorWatcher {
                 cur = &body[cl + 7..];
             }
 
-            // Extract optional <image ... src="..."/> path for authentic notification app/avatar logo!
-            let icon_hint = extract_xml_attr(xml, "<image", "src");
+            // Prefer explicit appLogoOverride image over hero banner images for authentic app logos
+            let icon_hint = extract_app_logo_hint(xml).or_else(|| extract_xml_attr(xml, "<image", "src"));
             let app_name = detect_toast_app_name(ctx_before, xml, icon_hint.as_deref());
+            if app_name.eq_ignore_ascii_case("WinDock") {
+                offset = abs_pos + end + 8;
+                continue;
+            }
 
             if !texts.is_empty() {
                 let title = texts[0].clone();
@@ -1881,6 +2203,22 @@ impl ToastMirrorWatcher {
         }
         out
     }
+}
+
+fn extract_app_logo_hint(xml: &str) -> Option<String> {
+    let mut rest = xml;
+    while let Some(idx) = rest.find("<image") {
+        let after = &rest[idx..];
+        let Some(close) = after.find('>') else { break };
+        let tag = &after[..close];
+        if tag.contains("appLogoOverride") {
+            if let Some(src) = extract_xml_attr(tag, "<image", "src") {
+                return Some(src);
+            }
+        }
+        rest = &after[close + 1..];
+    }
+    None
 }
 
 fn extract_xml_attr(xml: &str, tag_prefix: &str, attr_name: &str) -> Option<String> {
@@ -2024,6 +2362,11 @@ pub fn enumerate_open_windows() -> Vec<TaskbarWindowInfo> {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         if (style & WS_VISIBLE.0) == 0 || (ex & WS_EX_TOOLWINDOW.0) != 0 {
             return BOOL(1);
+        }
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+            if !owner.is_invalid() && (ex & WS_EX_APPWINDOW.0) == 0 {
+                return BOOL(1);
+            }
         }
         // Skip cloaked UWP/background shell windows so taskbar shows ONLY real desktop apps!
         let mut cloaked: u32 = 0;
@@ -2422,7 +2765,9 @@ pub fn spawn_system_monitor(state: SharedState) {
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()
             };
             let mut render_epv: Option<IAudioEndpointVolume> = None;
+            let mut render_meter: Option<IAudioMeterInformation> = None;
             let mut mic_epv: Option<IAudioEndpointVolume> = None;
+            let mut mic_meter: Option<IAudioMeterInformation> = None;
             let mut prev_vol: Option<(f32, bool)> = None;
             let mut prev_mic: Option<bool> = None;
             let mut prev_bright: Option<f32> = get_lcd_ioctl_brightness().or_else(get_ddcci_brightness);
@@ -2435,17 +2780,17 @@ pub fn spawn_system_monitor(state: SharedState) {
             loop {
                 tick = tick.wrapping_add(1);
                 // Re-acquire COM endpoint every ~3.5s or if missing (handles headphone plug/unplug cleanly!)
-                if render_epv.is_none() || tick % 50 == 0 {
+                if render_epv.is_none() || render_meter.is_none() || mic_meter.is_none() || tick % 50 == 0 {
                     unsafe {
                         if let Some(enm) = audio_enum.as_ref() {
-                            render_epv = enm
-                                .GetDefaultAudioEndpoint(eRender, eConsole)
-                                .ok()
-                                .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok());
-                            mic_epv = enm
-                                .GetDefaultAudioEndpoint(eCapture, eConsole)
-                                .ok()
-                                .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok());
+                            if let Ok(d) = enm.GetDefaultAudioEndpoint(eRender, eConsole) {
+                                render_epv = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok();
+                                render_meter = d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok();
+                            }
+                            if let Ok(d) = enm.GetDefaultAudioEndpoint(eCapture, eConsole) {
+                                mic_epv = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok();
+                                mic_meter = d.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None).ok();
+                            }
                         }
                     }
                 }
@@ -2549,8 +2894,42 @@ pub fn spawn_system_monitor(state: SharedState) {
                 if mic_sample.is_some() { prev_mic = mic_sample; }
                 if bright_sample.is_some() { prev_bright = bright_sample; }
 
-                // Drain queued wake signals, wait max 180ms (wakes in <1ms on any volume/brightness keypress or slider!)
-                let _ = hw_rx.recv_timeout(Duration::from_millis(180));
+                let audio_active = st_hw
+                    .read()
+                    .map(|s| {
+                        s.media.is_playing
+                            || (s.expanded && s.active_tab == crate::core::config::CardPanel::Call)
+                    })
+                    .unwrap_or(false);
+                if audio_active {
+                    let mut pk_out: Option<f32> = None;
+                    let mut pk_mic: Option<f32> = None;
+                    unsafe {
+                        if let Some(rm) = render_meter.as_ref() {
+                            if let Ok(pk) = rm.GetPeakValue() {
+                                pk_out = Some(pk.clamp(0.0, 1.0));
+                            } else {
+                                render_meter = None;
+                            }
+                        }
+                        if let Some(mm) = mic_meter.as_ref() {
+                            if let Ok(pk) = mm.GetPeakValue() {
+                                pk_mic = Some(pk.clamp(0.0, 1.0));
+                            } else {
+                                mic_meter = None;
+                            }
+                        }
+                    }
+                    if pk_out.is_some() || pk_mic.is_some() {
+                        if let Ok(mut st) = st_hw.write() {
+                            if let Some(p) = pk_out { st.media.audio_peak = p; }
+                            if let Some(m) = pk_mic { st.telemetry.mic_level = m; }
+                        }
+                    }
+                }
+
+                // Drain queued wake signals: 33ms when audio is live/mixer open, 180ms idle (0% idle CPU)
+                let _ = hw_rx.recv_timeout(Duration::from_millis(if audio_active { 33 } else { 180 }));
                 while hw_rx.try_recv().is_ok() {}
             }
         })
@@ -2836,16 +3215,37 @@ pub fn spawn_system_monitor(state: SharedState) {
                     refresh_hz
                 };
 
-                // REAL active audio endpoints (detects Bluetooth headset/speaker connect & disconnect!)
-                let audio_outs = if tick_count % 4 == 1 {
+                // REAL active audio endpoints & per-app mixer sessions
+                let audio_tab_open = state
+                    .read()
+                    .map(|s| s.expanded && s.active_tab == crate::core::config::CardPanel::Call)
+                    .unwrap_or(false);
+                let audio_outs = if tick_count % 4 == 1 || audio_tab_open {
                     audio_enum.as_ref().map(list_audio_outputs)
+                } else {
+                    None
+                };
+                let audio_ins = if tick_count % 4 == 1 || audio_tab_open {
+                    audio_enum.as_ref().map(list_audio_inputs)
+                } else {
+                    None
+                };
+                let audio_sessions = if audio_tab_open || tick_count % 3 == 1 {
+                    audio_enum.as_ref().map(enumerate_audio_sessions)
                 } else {
                     None
                 };
 
                 // REAL Windows Toast notification mirroring (`wpndatabase.db-wal` delta scan every 2s)
-                let new_toasts = if mirror_notif && tick_count % 2 == 1 {
-                    toast_watcher.poll_new_toasts()
+                let resolved_toasts: Vec<_> = if mirror_notif && tick_count % 2 == 1 {
+                    toast_watcher
+                        .poll_new_toasts()
+                        .into_iter()
+                        .map(|(app_name, title, body, icon_hint)| {
+                            let icon = crate::integrations::app_icons::resolve_app_icon(&app_name, icon_hint.as_deref());
+                            (app_name, title, body, icon)
+                        })
+                        .collect()
                 } else {
                     Vec::new()
                 };
@@ -2881,6 +3281,20 @@ pub fn spawn_system_monitor(state: SharedState) {
                     st.telemetry.process_mem_mb = proc_mem_mb;
                     st.telemetry.process_cpu_pct = proc_cpu_pct;
 
+                    if let Some(ins) = audio_ins {
+                        st.telemetry.audio_inputs = ins;
+                    }
+                    if let Some(sessions) = audio_sessions {
+                        st.telemetry.audio_sessions = sessions;
+                        let max_off = st.telemetry.audio_sessions.len().saturating_sub(3);
+                        if st.audio_sessions_scroll > max_off {
+                            st.audio_sessions_scroll = max_off;
+                        }
+                        if audio_tab_open {
+                            st.mark_dirty(crate::core::state::DIRTY_ISLAND);
+                            should_wake_ui = true;
+                        }
+                    }
                     if let Some(outs) = audio_outs {
                         let cur_names: HashSet<String> = outs.iter().map(|(_, n, _)| n.clone()).collect();
                         if let Some(prev) = &prev_audio_names {
@@ -2897,9 +3311,8 @@ pub fn spawn_system_monitor(state: SharedState) {
                         st.telemetry.audio_outputs = outs;
                     }
 
-                    for (app_name, title, body, icon_hint) in new_toasts {
+                    for (app_name, title, body, icon) in resolved_toasts {
                         let ms = (st.settings.notification_seconds.max(2) as u64) * 1000;
-                        let icon = crate::integrations::app_icons::resolve_app_icon(&app_name, icon_hint.as_deref());
                         let accent = st.windows_accent;
                         st.push_app_notification(app_name, title, body, icon, accent, None, ms);
                     }
@@ -3166,6 +3579,7 @@ pub fn cycle_power_mode(state: &SharedState) {
     };
     let _ = std::process::Command::new("powercfg")
         .args(["/setactive", next.1])
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn();
     if let Ok(mut st) = state.write() {
         st.telemetry.power_mode = next.0.to_string();

@@ -20,8 +20,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-    KEY_READ,
+    RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_READ,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -35,6 +35,9 @@ static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<IconBitmap>>>> = OnceLo
 static ICON_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static ICON_QUEUE_TX: OnceLock<Sender<(String, Option<String>)>> = OnceLock::new();
 static WINAPPS_CACHE: OnceLock<Vec<(String, PathBuf)>> = OnceLock::new();
+static FAVICON_CACHE: OnceLock<Mutex<HashMap<String, Option<IconBitmap>>>> = OnceLock::new();
+static FAVICON_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static FAVICON_TX: OnceLock<Sender<String>> = OnceLock::new();
 
 fn cache() -> &'static Mutex<HashMap<String, Option<IconBitmap>>> {
     ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -144,11 +147,22 @@ pub fn resolve_app_icon(app_name: &str, icon_hint_path: Option<&str>) -> Option<
     }
 
     // 2. Locate real executable, Start Menu shortcut, or UWP logo for this app on the user's PC
-    let extracted = find_exe_for_app(&norm)
-        .and_then(|p| extract_hicon_rgba(&p))
-        .or_else(|| find_uwp_logo_for_app(&norm).and_then(|p| decode_image_wic_rgba(&p)))
-        .or_else(|| find_start_menu_lnk_for_app(&norm).and_then(|p| extract_hicon_rgba(&p)))
-        .map(Arc::new);
+    let prefer_uwp = matches!(
+        norm.as_str(),
+        "windowsterminal" | "windowscalculator" | "windowsnotepad" | "systemsettings"
+    );
+    let extracted = if prefer_uwp {
+        find_uwp_logo_for_app(&norm)
+            .and_then(|p| decode_image_wic_rgba(&p))
+            .or_else(|| find_exe_for_app(&norm).and_then(|p| extract_hicon_rgba(&p)))
+            .or_else(|| find_start_menu_lnk_for_app(&norm).and_then(|p| extract_hicon_rgba(&p)))
+    } else {
+        find_exe_for_app(&norm)
+            .and_then(|p| extract_hicon_rgba(&p))
+            .or_else(|| find_uwp_logo_for_app(&norm).and_then(|p| decode_image_wic_rgba(&p)))
+            .or_else(|| find_start_menu_lnk_for_app(&norm).and_then(|p| extract_hicon_rgba(&p)))
+    }
+    .map(Arc::new);
 
     if let Ok(mut g) = cache().lock() {
         if g.len() > 512 { g.clear(); }
@@ -179,6 +193,10 @@ fn normalize_app_key(raw: &str) -> String {
     if clean.contains("steam") { return "steam".into(); }
     if clean.contains("explorer") || clean.contains("file explorer") { return "explorer".into(); }
     if clean.contains("windowsterminal") || clean == "wt" || clean.contains("terminal") { return "windowsterminal".into(); }
+    if clean == "calc" || clean.contains("calculator") { return "windowscalculator".into(); }
+    if clean.starts_with("ms-settings") || clean.contains("systemsettings") || clean == "settings" { return "systemsettings".into(); }
+    if clean == "notepad" || clean.contains("windowsnotepad") { return "windowsnotepad".into(); }
+    if clean == "taskmgr" || clean.contains("task manager") { return "taskmgr".into(); }
     if clean.contains("antigravity") { return "antigravity".into(); }
     if clean.contains("obs") { return "obs64".into(); }
     if clean.contains("notion") { return "notion".into(); }
@@ -271,7 +289,10 @@ fn find_exe_for_app(app_key: &str) -> Option<PathBuf> {
         ],
         "securityhealthsystray" => vec![PathBuf::from(r"C:\Windows\System32\SecurityHealthSystray.exe")],
         "explorer" => vec![PathBuf::from(r"C:\Windows\explorer.exe")],
-        "notepad" => vec![PathBuf::from(r"C:\Windows\System32\notepad.exe")],
+        "windowsnotepad" => vec![PathBuf::from(r"C:\Windows\System32\notepad.exe")],
+        "windowscalculator" => vec![PathBuf::from(r"C:\Windows\System32\calc.exe")],
+        "systemsettings" => vec![PathBuf::from(r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe")],
+        "windowsterminal" => vec![PathBuf::from(&local).join(r"Microsoft\WindowsApps\wt.exe")],
         "taskmgr" => vec![PathBuf::from(r"C:\Windows\System32\Taskmgr.exe")],
         "windows_system" => vec![PathBuf::from(r"C:\Windows\System32\SecurityHealthSystray.exe")],
         _ => Vec::new(),
@@ -335,18 +356,67 @@ fn query_app_path_reg(root: HKEY, exe_name: &str) -> Option<PathBuf> {
     }
 }
 
-/// Searches cached WindowsApps package dirs ONCE for UWP/Store app logos (WhatsApp, Teams, Outlook, Windows Terminal, etc.)
+/// Searches cached Windows AppModel Registry packages & WindowsApps dirs for UWP/Store app logos
 fn find_uwp_logo_for_app(app_key: &str) -> Option<PathBuf> {
+    if app_key == "systemsettings" {
+        for cand in [
+            r"C:\Windows\ImmersiveControlPanel\images\logo.scale-200.png",
+            r"C:\Windows\ImmersiveControlPanel\images\logo.scale-150.png",
+            r"C:\Windows\ImmersiveControlPanel\images\logo.contrast-black_scale-200.png",
+            r"C:\Windows\ImmersiveControlPanel\images\logo.contrast-black_scale-100.png",
+        ] {
+            let p = PathBuf::from(cand);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
     let entries = WINAPPS_CACHE.get_or_init(|| {
+        let mut out: Vec<(String, PathBuf)> = Vec::new();
+        let mut seen = HashSet::new();
+        unsafe {
+            let sub = HSTRING::from(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages");
+            let mut hroot = HKEY::default();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, &sub, 0, KEY_READ, &mut hroot).is_ok() {
+                let val_name = HSTRING::from("PackageRootFolder");
+                let mut idx = 0u32;
+                let mut name_buf = [0u16; 260];
+                loop {
+                    let mut nlen = name_buf.len() as u32;
+                    if RegEnumKeyExW(hroot, idx, PWSTR(name_buf.as_mut_ptr()), &mut nlen, None, PWSTR::null(), None, None).is_err() {
+                        break;
+                    }
+                    idx += 1;
+                    let pkg_name = String::from_utf16_lossy(&name_buf[..nlen as usize]);
+                    let pkg_w = HSTRING::from(pkg_name.as_str());
+                    let mut hpkg = HKEY::default();
+                    if RegOpenKeyExW(hroot, &pkg_w, 0, KEY_READ, &mut hpkg).is_ok() {
+                        let mut pbuf = [0u16; 520];
+                        let mut psz = (pbuf.len() * 2) as u32;
+                        if RegQueryValueExW(hpkg, &val_name, None, None, Some(pbuf.as_mut_ptr() as *mut u8), Some(&mut psz)).is_ok() && psz >= 4 {
+                            let plen = (psz as usize / 2).saturating_sub(1);
+                            let root_s = String::from_utf16_lossy(&pbuf[..plen]).trim_end_matches('\0').to_string();
+                            let low = pkg_name.to_ascii_lowercase();
+                            if !root_s.is_empty() && seen.insert(low.clone()) {
+                                out.push((low, PathBuf::from(root_s)));
+                            }
+                        }
+                        let _ = RegCloseKey(hpkg);
+                    }
+                }
+                let _ = RegCloseKey(hroot);
+            }
+        }
         let winapps = PathBuf::from(r"C:\Program Files\WindowsApps");
-        std::fs::read_dir(&winapps)
-            .ok()
-            .map(|rd| {
-                rd.flatten()
-                    .map(|e| (e.file_name().to_string_lossy().to_ascii_lowercase(), e.path()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        if let Ok(rd) = std::fs::read_dir(&winapps) {
+            for e in rd.flatten() {
+                let low = e.file_name().to_string_lossy().to_ascii_lowercase();
+                if seen.insert(low.clone()) {
+                    out.push((low, e.path()));
+                }
+            }
+        }
+        out
     });
     for (name, path) in entries {
         if !name.contains(app_key) {
@@ -355,22 +425,35 @@ fn find_uwp_logo_for_app(app_key: &str) -> Option<PathBuf> {
         for sub in ["Assets", "Images", "Assets\\Images"] {
             let assets = path.join(sub);
             if let Ok(ae) = std::fs::read_dir(&assets) {
-                let mut best: Option<(u8, PathBuf)> = None;
+                let mut best: Option<(i32, PathBuf)> = None;
                 for f in ae.flatten() {
                     let fn_low = f.file_name().to_string_lossy().to_ascii_lowercase();
-                    if !fn_low.ends_with(".png") || fn_low.contains("contrast") || fn_low.contains("splash") {
+                    if !fn_low.ends_with(".png") || fn_low.contains("splash") {
                         continue;
                     }
-                    let prio = if fn_low.contains("square44x44logo") || fn_low.contains("applist") {
-                        3
+                    let mut prio = if fn_low.contains("targetsize-48") || fn_low.contains("targetsize-32") {
+                        50
+                    } else if fn_low.contains("square44x44logo") || fn_low.contains("applist") {
+                        40
                     } else if fn_low.contains("storelogo") || fn_low.contains("appicon") {
-                        2
+                        30
                     } else if fn_low.contains("medtile") || fn_low.contains("square150x150logo") || fn_low.contains("logo") {
-                        1
+                        20
                     } else {
                         0
                     };
-                    if prio > 0 && best.as_ref().map(|(bp, _)| prio > *bp).unwrap_or(true) {
+                    if prio <= 0 {
+                        continue;
+                    }
+                    if fn_low.contains("contrast") {
+                        prio -= 15;
+                    }
+                    if fn_low.contains("scale-200") {
+                        prio += 6;
+                    } else if fn_low.contains("unplated") {
+                        prio += 4;
+                    }
+                    if best.as_ref().map(|(bp, _)| prio > *bp).unwrap_or(true) {
                         best = Some((prio, f.path()));
                     }
                 }
@@ -514,12 +597,19 @@ fn decode_image_wic_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
+    decode_image_bytes_wic_rgba(&bytes)
+}
+
+fn decode_image_bytes_wic_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+        return None;
+    }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let stream = factory.CreateStream().ok()?;
-        stream.InitializeFromMemory(&bytes).ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
         let decoder = factory
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .ok()?;
@@ -544,4 +634,84 @@ fn decode_image_wic_rgba(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
         conv.CopyPixels(std::ptr::null(), w * 4, &mut rgba).ok()?;
         Some((w, h, rgba))
     }
+}
+
+fn extract_favicon_host(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host_port = without_scheme.split('/').next().unwrap_or("").split('?').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+    host
+}
+
+fn favicon_worker_tx() -> &'static Sender<String> {
+    FAVICON_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<String>();
+        let _ = std::thread::Builder::new()
+            .name("wd-favicon-loader".into())
+            .spawn(move || {
+                while let Ok(host) = rx.recv() {
+                    let fav_dir = crate::core::config::Settings::data_dir().join("favicons");
+                    let _ = std::fs::create_dir_all(&fav_dir);
+                    let safe_name: String = host
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+                        .collect();
+                    let cache_file = fav_dir.join(format!("{}.img", safe_name));
+
+                    let mut decoded = std::fs::read(&cache_file)
+                        .ok()
+                        .and_then(|b| decode_image_bytes_wic_rgba(&b));
+
+                    if decoded.is_none() {
+                        let path = format!("/s2/favicons?domain={}&sz=64", host);
+                        let raw_bytes = crate::integrations::network_feeds::http_get_bytes("www.google.com", 443, &path, true)
+                            .or_else(|| crate::integrations::network_feeds::http_get_bytes(&host, 443, "/favicon.ico", true));
+                        if let Some(bytes) = raw_bytes {
+                            if let Some(img) = decode_image_bytes_wic_rgba(&bytes) {
+                                let _ = std::fs::write(&cache_file, &bytes);
+                                decoded = Some(img);
+                            }
+                        }
+                    }
+
+                    if let Ok(mut g) = FAVICON_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+                        if g.len() > 256 {
+                            g.clear();
+                        }
+                        g.insert(host.clone(), decoded.map(Arc::new));
+                    }
+                    if let Ok(mut inf) = FAVICON_INFLIGHT.get_or_init(|| Mutex::new(HashSet::new())).lock() {
+                        inf.remove(&host);
+                    }
+                    crate::core::state::notify_ui_wakeup();
+                }
+            });
+        tx
+    })
+}
+
+/// Non-blocking O(1) website favicon lookup with async WinHTTP download + disk caching.
+pub fn get_cached_favicon(url: &str) -> Option<IconBitmap> {
+    let host = extract_favicon_host(url);
+    if host.is_empty() || !host.contains('.') {
+        return None;
+    }
+    if let Ok(g) = FAVICON_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        if let Some(hit) = g.get(&host) {
+            return hit.clone();
+        }
+    }
+    let should_queue = FAVICON_INFLIGHT
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .map(|mut s| s.insert(host.clone()))
+        .unwrap_or(false);
+    if should_queue {
+        let _ = favicon_worker_tx().send(host);
+    }
+    None
 }

@@ -3,8 +3,8 @@ use crate::core::config::{
 };
 use crate::core::spring::IslandSprings;
 use crate::core::state::{
-    AgentSession, AgentStatus, AppState, ClipKind, ClipboardEntry, HudKind, TaskbarWindowInfo,
-    now_epoch,
+    AgentSession, AgentStatus, AppState, AudioDropdown, AudioSessionItem, ClipKind, ClipboardEntry,
+    HudKind, PendingPhonePair, TaskbarWindowInfo, now_epoch,
 };
 use crate::core::theme::{COLOR_AMBER, COLOR_GREEN, Rgba};
 use crate::render::dcomp::{GpuCore, WindowSurface};
@@ -43,6 +43,62 @@ pub fn run_visual_audit(out_dir: &str) {
     st.telemetry.fps = 144;
     st.telemetry.net_down_mbps = 42.5;
     st.telemetry.net_up_mbps = 8.4;
+    st.telemetry.audio_outputs = vec![
+        ("out1".into(), "Speakers (Realtek Audio)".into(), true),
+        ("out2".into(), "Headphones (WH-1000XM5)".into(), false),
+    ];
+    st.telemetry.audio_inputs = vec![
+        ("in1".into(), "Microphone Array (AMD Audio)".into(), true),
+    ];
+    st.telemetry.audio_sessions = vec![
+        AudioSessionItem {
+            pid: 1001,
+            key: "spotify.exe".into(),
+            display_name: "Spotify".into(),
+            exe_path: String::new(),
+            icon_rgba: crate::integrations::app_icons::resolve_app_icon("Spotify", None),
+            volume: 86.0,
+            muted: false,
+            peak: 0.72,
+            is_system: false,
+        },
+        AudioSessionItem {
+            pid: 1002,
+            key: "chrome.exe".into(),
+            display_name: "Chrome".into(),
+            exe_path: String::new(),
+            icon_rgba: crate::integrations::app_icons::resolve_app_icon("Chrome", None),
+            volume: 64.0,
+            muted: false,
+            peak: 0.18,
+            is_system: false,
+        },
+        AudioSessionItem {
+            pid: 1003,
+            key: "discord.exe".into(),
+            display_name: "Discord".into(),
+            exe_path: String::new(),
+            icon_rgba: crate::integrations::app_icons::resolve_app_icon("Discord", None),
+            volume: 100.0,
+            muted: true,
+            peak: 0.0,
+            is_system: false,
+        },
+        AudioSessionItem {
+            pid: 0,
+            key: "system_sounds".into(),
+            display_name: "System Sounds".into(),
+            exe_path: String::new(),
+            icon_rgba: None,
+            volume: 52.0,
+            muted: false,
+            peak: 0.0,
+            is_system: true,
+        },
+    ];
+    for app in &st.settings.launch_apps {
+        let _ = crate::integrations::app_icons::resolve_app_icon(app, None);
+    }
 
     st.media.active = true;
     st.media.is_playing = true;
@@ -243,7 +299,14 @@ pub fn run_visual_audit(out_dir: &str) {
     let mut isl_surf = WindowSurface::new_offscreen(&gpu, OVERLAY_W, OVERLAY_H, 1.0).expect("isl offscreen");
     let snap_island = |surf: &mut WindowSurface, st: &AppState, name: &str| {
         let (w, h, r, y, f) = compute_target_geometry(st);
-        let sp = IslandSprings::new(w, h, r, y, f);
+        let mut sp = IslandSprings::new(w, h, r, y, f);
+        let eff_pos = st.media.effective_position_sec();
+        if let Some(li) = st.media.active_lyric_index(eff_pos) {
+            sp.lyric_scroll.snap(li as f32);
+        }
+        for step_i in 0..8 {
+            sp.step_audio_bars(0.03, 1.2 + step_i as f32 * 0.03, st.media.is_playing, st.media.audio_peak.max(0.65), &st.media.spectrum);
+        }
         let _ = render_island_frame(&gpu, surf, glass.as_ref(), st, &sp, 1.5, 0.0, None);
         let _ = surf.save_png(&gpu, &dir.join(name));
     };
@@ -295,10 +358,44 @@ pub fn run_visual_audit(out_dir: &str) {
         (CardPanel::Deck, "island_tab_deck.png"),
         (CardPanel::Phone, "island_tab_phone.png"),
         (CardPanel::Notifications, "island_tab_notices.png"),
+        (CardPanel::Call, "island_tab_call.png"),
     ] {
         st.active_tab = tab;
         snap_island(&mut isl_surf, &st, fname);
     }
+
+    // Music Tab deep audit: word-by-word lyrics, sentence lyrics, zero-jitter scrub tooltip, SongShape bar
+    st.active_tab = CardPanel::Media;
+    st.settings.show_lyrics = true;
+    let saved_pos = st.media.position_sec;
+    let saved_play = st.media.is_playing;
+    st.media.is_playing = false; // keep deterministic position_sec
+
+    // 1) Enhanced word-by-word LRC snapshot mid-word
+    st.media.synced_lyrics = crate::integrations::media::parse_lrc_lyrics(
+        "[01:34.00]Waiting in a car\n[01:36.80]<01:36.80>Waiting <01:37.30>for <01:37.65>a <01:37.90>ride <01:38.45>in <01:38.80>the <01:39.10>dark\n[01:41.50]The night city grows",
+        243.0,
+    );
+    st.media.position_sec = 98.15;
+    snap_island(&mut isl_surf, &st, "island_tab_music_lyrics_word.png");
+
+    // 2) Sentence-by-sentence LRC snapshot with progressive word illumination
+    st.media.synced_lyrics = crate::integrations::media::parse_lrc_lyrics(
+        "[01:34.00]Waiting in a car\n[01:37.00]Waiting for a ride in the dark\n[01:41.50]The night city grows",
+        243.0,
+    );
+    st.media.position_sec = 98.7;
+    snap_island(&mut isl_surf, &st, "island_tab_music_lyrics_sentence.png");
+
+    // 3) Zero-jitter active scrub drag snapshot (floating timestamp tooltip pill)
+    st.media.seek_drag_ratio = Some(0.62);
+    snap_island(&mut isl_surf, &st, "island_tab_music_scrubbing.png");
+    st.media.seek_drag_ratio = None;
+
+    st.settings.show_lyrics = false;
+    st.media.position_sec = saved_pos;
+    st.media.synced_lyrics.clear();
+    st.media.is_playing = saved_play;
     // v10 Clipboard Copied! inline badge + bottom floating action toast audit snapshot!
     st.active_tab = CardPanel::Clipboard;
     st.last_copied_clip = Some((3, std::time::Instant::now()));
@@ -306,6 +403,38 @@ pub fn run_visual_audit(out_dir: &str) {
     snap_island(&mut isl_surf, &st, "island_tab_clipboard_copied.png");
     st.last_copied_clip = None;
     st.active_hud = None;
+
+    // v11 Audits: Audio Studio Output Selector Dropdown + Phone Pairing Approval + Verbose Antigravity Mini Pill
+    st.active_tab = CardPanel::Call;
+    st.audio_dropdown = AudioDropdown::Output;
+    snap_island(&mut isl_surf, &st, "island_tab_call_dropdown.png");
+    st.audio_dropdown = AudioDropdown::None;
+
+    st.active_tab = CardPanel::Phone;
+    st.phone_deck.pending_pairs.push(PendingPhonePair {
+        id: "demo1234".into(),
+        device_name: "Pixel 9 Pro".into(),
+        peer_ip: "192.168.1.42".into(),
+        ua_hash: "deadbeef".into(),
+        token: String::new(),
+        requested_epoch: now_epoch(),
+        status: 0,
+    });
+    snap_island(&mut isl_surf, &st, "island_tab_phone_approval.png");
+    st.phone_deck.pending_pairs.clear();
+
+    st.expanded = false;
+    let saved_play2 = st.media.is_playing;
+    st.media.is_playing = false;
+    if let Some(ag) = st.agents.first_mut() {
+        ag.name = "Antigravity".into();
+        ag.status = AgentStatus::Working;
+        ag.tool_label = "Editing".into();
+        ag.detail = "Editing island.rs · Smooth audio dropdown".into();
+    }
+    snap_island(&mut isl_surf, &st, "island_compact_agent_verbose.png");
+    st.media.is_playing = saved_play2;
+    st.expanded = true;
 
     // Vertical Left-Edge Side Notch showcase (Compact Music + Vertical Volume HUD)
     st.expanded = false;

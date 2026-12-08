@@ -66,16 +66,33 @@ function paint(err){{
 async function submitPin(){{
   busy=true;msg.textContent='';
   try{{
-    const r=await fetch('/api/auth',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{pin,device:devName()}})}});
+    const r=await fetch('/api/auth',{{method:'POST',headers:{{'Content-Type':'application/json','X-WinDock-Client':'1'}},body:JSON.stringify({{pin,device:devName()}})}});
     const j=await r.json().catch(()=>({{}}));
-    if(r.ok&&j.ok){{location.replace('/{tab}');return;}}
+    if(r.ok&&j.ok&&j.pair_id){{
+      msg.style.color='#64d2ff';
+      msg.textContent='Approve this phone on your PC…';
+      for(let k=0;k<90;k++){{
+        await new Promise(res=>setTimeout(res,700));
+        const pr=await fetch('/api/pair-status?id='+encodeURIComponent(j.pair_id),{{cache:'no-store'}});
+        const pj=await pr.json().catch(()=>({{}}));
+        if(pj.status==='approved'){{location.replace('/{tab}');return;}}
+        if(pj.status==='denied'){{
+          msg.style.color='var(--err)';msg.textContent='Pairing declined on PC';
+          pin='';paint(false);busy=false;return;
+        }}
+      }}
+      msg.style.color='var(--err)';msg.textContent='Approval timed out';
+      pin='';paint(false);busy=false;return;
+    }}
+    msg.style.color='var(--err)';
     paint(true);dotsEl.classList.remove('shake');void dotsEl.offsetWidth;dotsEl.classList.add('shake');
     msg.textContent=j.error||(r.status===429?'Too many attempts, wait 60s':'Incorrect PIN');
     setTimeout(()=>{{pin='';paint(false);busy=false;}},480);
-  }}catch(e){{msg.textContent='Connection lost';pin='';paint(false);busy=false;}}
+  }}catch(e){{msg.style.color='var(--err)';msg.textContent='Connection lost';pin='';paint(false);busy=false;}}
 }}
 document.getElementById('pad').addEventListener('click',e=>{{
   const b=e.target.closest('button');if(!b||busy)return;
+  if(navigator.vibrate)navigator.vibrate(10);
   if(b.dataset.n!==undefined&&pin.length<6){{pin+=b.dataset.n;paint(false);if(pin.length===6)submitPin();}}
   else if(b.dataset.fn==='del'){{pin=pin.slice(0,-1);paint(false);msg.textContent='';}}
   else if(b.dataset.fn==='clr'){{pin='';paint(false);msg.textContent='';}}
@@ -290,10 +307,10 @@ const toastEl=document.getElementById('toast');
 function toast(m){{toastEl.textContent=m;toastEl.classList.add('show');clearTimeout(window._tt);window._tt=setTimeout(()=>toastEl.classList.remove('show'),1800);}}
 function fmt(s){{s=Math.max(0,Math.floor(s||0));return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');}}
 async function deck(p,body){{
-  const r=await fetch('/api/deck/'+p,{{method:'POST',body:body||''}});
+  const r=await fetch('/api/deck/'+p,{{method:'POST',headers:{{'X-WinDock-Client':'1'}},body:body||''}});
   if(r.status===401)location.reload();
 }}
-async function logout(){{await fetch('/api/logout',{{method:'POST'}});location.reload();}}
+async function logout(){{await fetch('/api/logout',{{method:'POST',headers:{{'X-WinDock-Client':'1'}}}});location.reload();}}
 function go(tab){{
   document.querySelectorAll('.page').forEach(p=>p.classList.toggle('active',p.id==='p-'+tab));
   document.querySelectorAll('.nb').forEach(b=>b.classList.toggle('on',b.dataset.t===tab));
@@ -344,13 +361,13 @@ volEl.addEventListener('change',()=>{{volDrag=false;deck('vol?v='+volEl.value);}
 async function uploadFile(){{
   const f=document.getElementById('fIn').files[0];if(!f)return toast('Pick a file first');
   toast('Uploading…');
-  const r=await fetch('/api/upload?name='+encodeURIComponent(f.name),{{method:'POST',body:f}});
+  const r=await fetch('/api/upload?name='+encodeURIComponent(f.name),{{method:'POST',headers:{{'X-WinDock-Client':'1'}},body:f}});
   if(r.status===401)return location.reload();
   toast(r.ok?'Sent to PC shelf!':'Upload failed');poll();
 }}
 async function sendClip(){{
   const t=document.getElementById('clipIn');if(!t.value.trim())return;
-  const r=await fetch('/api/send-text',{{method:'POST',body:t.value}});
+  const r=await fetch('/api/send-text',{{method:'POST',headers:{{'X-WinDock-Client':'1'}},body:t.value}});
   if(r.status===401)return location.reload();
   t.value='';toast('Sent to PC clipboard');poll();
 }}

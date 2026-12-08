@@ -149,40 +149,6 @@ pub enum PillVisualizer {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum ProgressBarStyle {
-    Wave,
-    Pixels,
-    Comet,
-    SongShape,
-    Simple,
-    Hearts,
-}
-
-impl ProgressBarStyle {
-    pub const ALL: &'static [ProgressBarStyle] = &[
-        Self::Wave,
-        Self::Pixels,
-        Self::Comet,
-        Self::SongShape,
-        Self::Simple,
-        Self::Hearts,
-    ];
-
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Wave => "Wave",
-            Self::Pixels => "Pixels",
-            Self::Comet => "Comet",
-            Self::SongShape => "Song shape",
-            Self::Simple => "Simple",
-            Self::Hearts => "Hearts",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum IdleFaceKind {
     Empty,
     Time,
@@ -550,7 +516,6 @@ pub struct Settings {
 
     // Music
     pub visualizer: PillVisualizer,
-    pub progress_bar: ProgressBarStyle,
     pub music_album_bg: bool,
     pub show_lyrics: bool,
     pub title_in_pill: bool,
@@ -754,7 +719,6 @@ impl Default for Settings {
             app_rules: Vec::new(),
 
             visualizer: PillVisualizer::Bars,
-            progress_bar: ProgressBarStyle::Wave,
             music_album_bg: true,
             show_lyrics: false,
             title_in_pill: false,

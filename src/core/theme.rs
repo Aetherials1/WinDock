@@ -39,6 +39,16 @@ impl Rgba {
     pub fn to_array(self) -> [f32; 4] {
         [self.r, self.g, self.b, self.a]
     }
+
+    pub fn lerp(a: Self, b: Self, t: f32) -> Self {
+        let k = t.clamp(0.0, 1.0);
+        Self {
+            r: a.r + (b.r - a.r) * k,
+            g: a.g + (b.g - a.g) * k,
+            b: a.b + (b.b - a.b) * k,
+            a: a.a + (b.a - a.a) * k,
+        }
+    }
 }
 
 /// Exact palette structure matching `WinDock theme specs` (`0x8c9cf8..0x8ca381`)

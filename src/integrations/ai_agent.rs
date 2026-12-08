@@ -5,8 +5,9 @@
 use crate::core::state::{notify_ui_wakeup, HudKind, SharedState};
 use crate::core::theme::{COLOR_AMBER, COLOR_GREEN, COLOR_RED};
 use crate::integrations::system::{
-    send_key_combo, send_mouse_abs_click, send_mouse_abs_double_click, send_mouse_abs_drag,
-    send_mouse_abs_move, send_mouse_scroll, send_unicode_text,
+    focus_window_by_app_name, send_key_combo, send_mouse_abs_click, send_mouse_abs_double_click,
+    send_mouse_abs_drag, send_mouse_abs_move, send_mouse_scroll, send_unicode_text, shell_open,
+    write_clipboard_text,
 };
 use base64::Engine;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,12 +18,19 @@ use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppRGB,
+    IWICImagingFactory, WICBitmapEncoderNoCache,
+};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
+use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
 static AI_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -304,8 +312,8 @@ pub fn start_ai_agent_task(state: SharedState, prompt: String, control_mode: boo
         .name("np-ai-agent".into())
         .spawn(move || {
             if !control_mode {
-                let b64_img = if include_screen {
-                    capture_screen_png_base64(1280)
+                let cap = if include_screen {
+                    capture_screen_image_base64(1280)
                 } else {
                     None
                 };
@@ -313,8 +321,9 @@ pub fn start_ai_agent_task(state: SharedState, prompt: String, control_mode: boo
                     finish_cancelled(&state);
                     return;
                 }
+                let img_arg = cap.as_ref().map(|c| (c.0.as_str(), c.1.as_str()));
                 let sys = "You are WinDock's concise desktop AI assistant. Look closely at the user's screenshot if provided and give a direct, helpful, accurate answer in plain text (no markdown walls).";
-                match call_vision_llm(&provider, &api_key, &model, &base_url, sys, &prompt, b64_img.as_deref()) {
+                match call_vision_llm(&provider, &api_key, &model, &base_url, sys, &prompt, img_arg) {
                     Ok(reply) => {
                         if let Ok(mut st) = state.write() {
                             st.ai_assistant.running = false;
@@ -334,34 +343,62 @@ pub fn start_ai_agent_task(state: SharedState, prompt: String, control_mode: boo
             let sys_ctrl = concat!(
                 "You are an autonomous Windows desktop control agent inside WinDock. ",
                 "You see a screenshot of the user's primary monitor. Coordinates (x, y) are ALWAYS normalized 0..1000 where (0,0) is top-left and (1000,1000) is bottom-right. ",
-                "Respond with ONLY ONE valid JSON object (no markdown fences, no extra prose) choosing the next single action:\n",
+                "Respond with ONLY ONE valid JSON object (no markdown fences, no extra prose) choosing the next single action or batch:\n",
                 "- {\"thought\":\"...\",\"action\":\"click\",\"x\":500,\"y\":300}\n",
                 "- {\"thought\":\"...\",\"action\":\"right_click\",\"x\":500,\"y\":300}\n",
                 "- {\"thought\":\"...\",\"action\":\"double_click\",\"x\":500,\"y\":300}\n",
+                "- {\"thought\":\"...\",\"action\":\"click_and_type\",\"x\":500,\"y\":300,\"text\":\"hello\",\"submit\":true}\n",
                 "- {\"thought\":\"...\",\"action\":\"move\",\"x\":500,\"y\":300}\n",
                 "- {\"thought\":\"...\",\"action\":\"drag\",\"x1\":100,\"y1\":100,\"x2\":400,\"y2\":300}\n",
-                "- {\"thought\":\"...\",\"action\":\"scroll\",\"delta\":-360} (negative scrolls down, positive scrolls up)\n",
+                "- {\"thought\":\"...\",\"action\":\"scroll\",\"delta\":-360}\n",
                 "- {\"thought\":\"...\",\"action\":\"type\",\"text\":\"hello\"}\n",
-                "- {\"thought\":\"...\",\"action\":\"key\",\"combo\":\"Ctrl+L\"} (supports Ctrl, Alt, Shift, Win, Enter, Tab, Esc, Backspace, Space, Up/Down/Left/Right, F1-F12, letters/digits)\n",
+                "- {\"thought\":\"...\",\"action\":\"paste\",\"text\":\"fast multi-word text\"}\n",
+                "- {\"thought\":\"...\",\"action\":\"key\",\"combo\":\"Ctrl+L\"}\n",
+                "- {\"thought\":\"...\",\"action\":\"open\",\"target\":\"https://example.com\"}\n",
+                "- {\"thought\":\"...\",\"action\":\"focus\",\"app\":\"chrome\"}\n",
+                "- {\"thought\":\"...\",\"action\":\"batch\",\"steps\":[{\"action\":\"click\",\"x\":500,\"y\":300},{\"action\":\"paste\",\"text\":\"query\"},{\"action\":\"key\",\"combo\":\"Enter\"}]}\n",
                 "- {\"thought\":\"...\",\"action\":\"wait\",\"ms\":800}\n",
                 "- {\"thought\":\"...\",\"action\":\"done\",\"message\":\"Summary of what was completed\"}\n",
-                "Be accurate with coordinates. Once the user's goal is achieved, immediately return action=\"done\"."
+                "Prefer `click_and_type`, `open`, `focus`, or `batch` to finish in fewer steps. Once achieved, immediately return action=\"done\"."
             );
 
             let mut history: Vec<String> = Vec::new();
+            let mut prev_hash: Option<u64> = None;
             for step in 1..=max_steps {
                 if AI_CANCEL.load(Ordering::SeqCst) {
                     finish_cancelled(&state);
                     return;
                 }
                 update_step(&state, step, max_steps, "Seeing screen & deciding next action…");
-                let Some(b64_img) = capture_screen_png_base64(1280) else {
+                let Some((mime, b64_img, frame_hash, scr_w, scr_h)) = capture_screen_image_base64(1280) else {
                     finish_with_error(&state, "Failed to capture desktop screen.");
                     return;
                 };
 
-                let fg = state.read().map(|s| s.foreground_process.clone()).unwrap_or_default();
-                let mut user_msg = format!("Goal: {}\nStep: {}/{}\nActive app: {}", prompt, step, max_steps, fg);
+                let (fg, win_titles) = state
+                    .read()
+                    .map(|s| {
+                        let titles: Vec<String> = s
+                            .open_windows
+                            .iter()
+                            .take(6)
+                            .map(|w| w.title.chars().take(36).collect())
+                            .collect();
+                        (s.foreground_process.clone(), titles)
+                    })
+                    .unwrap_or_default();
+                let mut user_msg = format!(
+                    "Goal: {}\nStep: {}/{}\nScreen: {}x{}\nActive app: {}",
+                    prompt, step, max_steps, scr_w, scr_h, fg
+                );
+                if !win_titles.is_empty() {
+                    user_msg.push_str("\nOpen windows: ");
+                    user_msg.push_str(&win_titles.join(" | "));
+                }
+                if prev_hash == Some(frame_hash) {
+                    user_msg.push_str("\nNote: Screen appears unchanged since last action. Try a different coordinate, focus/open, or shortcut.");
+                }
+                prev_hash = Some(frame_hash);
                 if !history.is_empty() {
                     user_msg.push_str("\nPrevious steps:\n");
                     for h in history.iter().rev().take(6).rev() {
@@ -371,7 +408,7 @@ pub fn start_ai_agent_task(state: SharedState, prompt: String, control_mode: boo
                     }
                 }
 
-                let raw_reply = match call_vision_llm(&provider, &api_key, &model, &base_url, sys_ctrl, &user_msg, Some(&b64_img)) {
+                let raw_reply = match call_vision_llm(&provider, &api_key, &model, &base_url, sys_ctrl, &user_msg, Some((&mime, &b64_img))) {
                     Ok(r) => r,
                     Err(err) => {
                         finish_with_error(&state, &err);
@@ -383,17 +420,32 @@ pub fn start_ai_agent_task(state: SharedState, prompt: String, control_mode: boo
                     return;
                 }
 
-                let Some(json_val) = extract_json_object(&raw_reply) else {
-                    // Model answered directly in text instead of JSON
-                    if let Ok(mut st) = state.write() {
-                        st.ai_assistant.running = false;
-                        st.ai_assistant.status_line = "Completed".into();
-                        st.ai_assistant.answer = raw_reply.trim().to_string();
-                        st.needs_redraw = true;
+                let json_val = match extract_json_object(&raw_reply) {
+                    Some(v) => v,
+                    None => {
+                        // Attempt one fast format-repair turn instead of aborting prematurely
+                        let repair_msg = format!(
+                            "Return ONLY one valid JSON action object (no markdown, no explanation). Fix this invalid output:\n{}",
+                            raw_reply.chars().take(320).collect::<String>()
+                        );
+                        match call_vision_llm(&provider, &api_key, &model, &base_url, sys_ctrl, &repair_msg, None)
+                            .ok()
+                            .and_then(|r2| extract_json_object(&r2))
+                        {
+                            Some(v2) => v2,
+                            None => {
+                                if let Ok(mut st) = state.write() {
+                                    st.ai_assistant.running = false;
+                                    st.ai_assistant.status_line = "Completed".into();
+                                    st.ai_assistant.answer = raw_reply.trim().to_string();
+                                    st.needs_redraw = true;
+                                }
+                                notify_ui_wakeup();
+                                AI_RUNNING.store(false, Ordering::SeqCst);
+                                return;
+                            }
+                        }
                     }
-                    notify_ui_wakeup();
-                    AI_RUNNING.store(false, Ordering::SeqCst);
-                    return;
                 };
 
                 let action = json_val.get("action").and_then(|v| v.as_str()).unwrap_or("done");
@@ -534,6 +586,61 @@ fn execute_desktop_action(action: &str, v: &serde_json::Value) -> String {
             send_key_combo(combo);
             format!("Key {}", combo)
         }
+        "click_and_type" => {
+            let (x, y) = (f("x", 500.0), f("y", 500.0));
+            let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            let submit = v.get("submit").and_then(|x| x.as_bool()).unwrap_or(false);
+            send_mouse_abs_click(x, y, false);
+            thread::sleep(Duration::from_millis(90));
+            if !txt.is_empty() {
+                send_unicode_text(txt);
+            }
+            if submit {
+                thread::sleep(Duration::from_millis(50));
+                send_key_combo("Enter");
+            }
+            format!("Click+Type ({:.0},{:.0}) \"{}\"", x, y, txt.chars().take(18).collect::<String>())
+        }
+        "paste" => {
+            let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            if !txt.is_empty() {
+                write_clipboard_text(txt);
+                thread::sleep(Duration::from_millis(35));
+                send_key_combo("Ctrl+V");
+            }
+            format!("Paste \"{}\"", txt.chars().take(24).collect::<String>())
+        }
+        "open" => {
+            let tgt = v.get("target").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if !tgt.is_empty() {
+                shell_open(tgt);
+            }
+            format!("Open {}", tgt.chars().take(28).collect::<String>())
+        }
+        "focus" => {
+            let app = v.get("app").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if !app.is_empty() {
+                let _ = focus_window_by_app_name(app);
+            }
+            format!("Focus {}", app.chars().take(24).collect::<String>())
+        }
+        "batch" => {
+            let mut summary = Vec::new();
+            if let Some(steps) = v.get("steps").and_then(|x| x.as_array()) {
+                for sub in steps.iter().take(4) {
+                    if AI_CANCEL.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let sub_act = sub.get("action").and_then(|a| a.as_str()).unwrap_or("");
+                    if sub_act == "batch" || sub_act == "done" {
+                        continue;
+                    }
+                    summary.push(execute_desktop_action(sub_act, sub));
+                    thread::sleep(Duration::from_millis(90));
+                }
+            }
+            format!("Batch: {}", summary.join(" -> "))
+        }
         "wait" => {
             let ms = v.get("ms").and_then(|x| x.as_u64()).unwrap_or(500).clamp(100, 4000);
             thread::sleep(Duration::from_millis(ms));
@@ -544,7 +651,15 @@ fn execute_desktop_action(action: &str, v: &serde_json::Value) -> String {
 }
 
 fn extract_json_object(raw: &str) -> Option<serde_json::Value> {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
+    if trimmed.starts_with("```") {
+        if let Some(nl) = trimmed.find('\n') {
+            trimmed = trimmed[nl + 1..].trim();
+        }
+        if let Some(end_fence) = trimmed.rfind("```") {
+            trimmed = trimmed[..end_fence].trim();
+        }
+    }
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
         if v.is_object() {
             return Some(v);
@@ -562,8 +677,43 @@ fn extract_json_object(raw: &str) -> Option<serde_json::Value> {
     None
 }
 
-/// Captures primary screen via Win32 GDI BitBlt, downscales cleanly to `max_w` width, and returns base64 PNG!
-pub fn capture_screen_png_base64(max_w: u32) -> Option<String> {
+unsafe fn encode_rgb_jpeg_wic(w: u32, h: u32, rgb: &[u8]) -> Option<Vec<u8>> {
+    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    let factory: IWICImagingFactory =
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+    let stream = CreateStreamOnHGlobal(windows::Win32::Foundation::HGLOBAL::default(), true).ok()?;
+    let encoder = factory
+        .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+        .ok()?;
+    encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+    let mut frame = None;
+    encoder.CreateNewFrame(&mut frame, std::ptr::null_mut()).ok()?;
+    let frame = frame?;
+    frame.Initialize(None).ok()?;
+    frame.SetSize(w, h).ok()?;
+    let mut fmt = GUID_WICPixelFormat24bppRGB;
+    frame.SetPixelFormat(&mut fmt).ok()?;
+    frame.WritePixels(h, w * 3, rgb).ok()?;
+    frame.Commit().ok()?;
+    encoder.Commit().ok()?;
+
+    let hmem = GetHGlobalFromStream(&stream).ok()?;
+    let size = GlobalSize(hmem);
+    if size == 0 {
+        return None;
+    }
+    let ptr = GlobalLock(hmem);
+    if ptr.is_null() {
+        return None;
+    }
+    let out = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+    let _ = GlobalUnlock(hmem);
+    Some(out)
+}
+
+/// Captures primary screen via Win32 GDI BitBlt, downscales to `max_w`, encodes compact JPEG (PNG fallback),
+/// and returns `(mime_type, base64, frame_hash, screen_w, screen_h)`.
+pub fn capture_screen_image_base64(max_w: u32) -> Option<(String, String, u64, u32, u32)> {
     unsafe {
         let sw = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
         let sh = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
@@ -598,7 +748,6 @@ pub fn capture_screen_png_base64(max_w: u32) -> Option<String> {
             return None;
         }
 
-        // Fast area-box downscale to max_w (keeps LLM latency fast & token cost low!)
         let (dw, dh, rgb) = if sw > max_w {
             let nw = max_w;
             let nh = ((sh as f64 * nw as f64) / sw as f64).round().max(1.0) as u32;
@@ -609,9 +758,9 @@ pub fn capture_screen_png_base64(max_w: u32) -> Option<String> {
                     let sx = ((x as u64 * sw as u64) / nw as u64).min(sw as u64 - 1) as usize;
                     let si = (sy * sw as usize + sx) * 4;
                     let di = (y as usize * nw as usize + x as usize) * 3;
-                    out[di] = bgra[si + 2];     // R
-                    out[di + 1] = bgra[si + 1]; // G
-                    out[di + 2] = bgra[si];     // B
+                    out[di] = bgra[si + 2];
+                    out[di + 1] = bgra[si + 1];
+                    out[di + 2] = bgra[si];
                 }
             }
             (nw, nh, out)
@@ -625,6 +774,22 @@ pub fn capture_screen_png_base64(max_w: u32) -> Option<String> {
             (sw, sh, out)
         };
 
+        let mut frame_hash = 14695981039346656037u64;
+        for b in rgb.iter().step_by(199) {
+            frame_hash ^= *b as u64;
+            frame_hash = frame_hash.wrapping_mul(1099511628211);
+        }
+
+        if let Some(jpeg) = encode_rgb_jpeg_wic(dw, dh, &rgb) {
+            return Some((
+                "image/jpeg".to_string(),
+                base64::engine::general_purpose::STANDARD.encode(&jpeg),
+                frame_hash,
+                sw,
+                sh,
+            ));
+        }
+
         let mut png_bytes = Vec::with_capacity(256 * 1024);
         {
             let mut enc = png::Encoder::new(&mut png_bytes, dw, dh);
@@ -634,8 +799,19 @@ pub fn capture_screen_png_base64(max_w: u32) -> Option<String> {
             let mut writer = enc.write_header().ok()?;
             writer.write_image_data(&rgb).ok()?;
         }
-        Some(base64::engine::general_purpose::STANDARD.encode(&png_bytes))
+        Some((
+            "image/png".to_string(),
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes),
+            frame_hash,
+            sw,
+            sh,
+        ))
     }
+}
+
+#[allow(dead_code)]
+pub fn capture_screen_png_base64(max_w: u32) -> Option<String> {
+    capture_screen_image_base64(max_w).map(|(_, b64, _, _, _)| b64)
 }
 
 /// Auto-detects provider & normalizes base URL/model so NVIDIA NIM (`nvapi-...`), 9Router (`localhost:20128`),
@@ -783,17 +959,17 @@ fn call_vision_llm(
     base_url: &str,
     system_prompt: &str,
     user_prompt: &str,
-    png_b64: Option<&str>,
+    img_data: Option<(&str, &str)>,
 ) -> Result<String, String> {
     let (eff_prov, eff_model, eff_url) = resolve_effective_endpoint(provider, api_key, model, base_url);
 
     match eff_prov.as_str() {
         "anthropic" => {
             let mut content = Vec::new();
-            if let Some(img) = png_b64 {
+            if let Some((mime, img)) = img_data {
                 content.push(serde_json::json!({
                     "type": "image",
-                    "source": { "type": "base64", "media_type": "image/png", "data": img }
+                    "source": { "type": "base64", "media_type": mime, "data": img }
                 }));
             }
             content.push(serde_json::json!({ "type": "text", "text": user_prompt }));
@@ -817,7 +993,7 @@ fn call_vision_llm(
                 "Content-Type: application/json\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nx-api-key: {}\r\nanthropic-version: 2023-06-01\r\n",
                 api_key
             );
-            let (status, resp) = winhttp_post(&url, &hdrs, &body)?;
+            let (status, resp) = winhttp_post_retry(&url, &hdrs, &body)?;
             let v = parse_json_response(status, &resp, &url)?;
             if let Some(err) = v.pointer("/error/message").and_then(|x| x.as_str()) {
                 return Err(err.to_string());
@@ -836,9 +1012,9 @@ fn call_vision_llm(
         }
         "gemini" => {
             let mut parts = vec![serde_json::json!({ "text": format!("{}\n\n{}", system_prompt, user_prompt) })];
-            if let Some(img) = png_b64 {
+            if let Some((mime, img)) = img_data {
                 parts.push(serde_json::json!({
-                    "inline_data": { "mime_type": "image/png", "data": img }
+                    "inline_data": { "mime_type": mime, "data": img }
                 }));
             }
             let body = serde_json::json!({
@@ -856,7 +1032,7 @@ fn call_vision_llm(
                 "Content-Type: application/json\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nx-goog-api-key: {}\r\n",
                 api_key
             );
-            let (status, resp) = winhttp_post(&url, &hdrs, &body)?;
+            let (status, resp) = winhttp_post_retry(&url, &hdrs, &body)?;
             let v = parse_json_response(status, &resp, &url)?;
             if let Some(err) = v.pointer("/error/message").and_then(|x| x.as_str()) {
                 return Err(err.to_string());
@@ -883,12 +1059,12 @@ fn call_vision_llm(
 
             let build_body = |include_img: bool| -> String {
                 let user_msg = if include_img {
-                    if let Some(img) = png_b64 {
+                    if let Some((mime, img)) = img_data {
                         serde_json::json!({
                             "role": "user",
                             "content": [
                                 { "type": "text", "text": user_prompt },
-                                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{}", img), "detail": "high" } }
+                                { "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", mime, img), "detail": "high" } }
                             ]
                         })
                     } else {
@@ -936,15 +1112,15 @@ fn call_vision_llm(
                 hdrs.push_str("HTTP-Referer: https://windock.local\r\nX-Title: WinDock\r\n");
             }
 
-            let want_img = png_b64.is_some() && !text_only_model;
+            let want_img = img_data.is_some() && !text_only_model;
             let body = build_body(want_img);
-            let (mut status, mut resp) = winhttp_post(&url, &hdrs, &body)?;
+            let (mut status, mut resp) = winhttp_post_retry(&url, &hdrs, &body)?;
             // If a text-only model rejects multimodal image_url (400/422), automatically retry once as plain text!
             if want_img && (status == 400 || status == 422) {
                 let rl = resp.to_ascii_lowercase();
                 if rl.contains("image") || rl.contains("vision") || rl.contains("multimodal") || rl.contains("content") {
                     let body_txt = build_body(false);
-                    if let Ok((st2, r2)) = winhttp_post(&url, &hdrs, &body_txt) {
+                    if let Ok((st2, r2)) = winhttp_post_retry(&url, &hdrs, &body_txt) {
                         status = st2;
                         resp = r2;
                     }
@@ -1079,4 +1255,53 @@ fn winhttp_post(url: &str, headers: &str, json_body: &str) -> Result<(u32, Strin
     let (status, bytes) = winhttp_post_bytes(url, headers, json_body.as_bytes())?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok((status, text))
+}
+
+fn winhttp_post_retry(url: &str, headers: &str, json_body: &str) -> Result<(u32, String), String> {
+    let mut last_err = None;
+    for attempt in 0..3 {
+        if AI_CANCEL.load(Ordering::SeqCst) {
+            return Err("Cancelled by user".into());
+        }
+        match winhttp_post(url, headers, json_body) {
+            Ok((status, body)) => {
+                let retryable = matches!(status, 429 | 500 | 502 | 503 | 504);
+                if !retryable || attempt == 2 {
+                    return Ok((status, body));
+                }
+            }
+            Err(e) => {
+                if attempt == 2 {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+        let wait_ms = if attempt == 0 { 800 } else { 1800 };
+        for _ in 0..(wait_ms / 80) {
+            if AI_CANCEL.load(Ordering::SeqCst) {
+                return Err("Cancelled by user".into());
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "Request failed".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_fenced_and_wrapped_json_actions() {
+        let fenced = "```json\n{\"thought\":\"open site\",\"action\":\"open\",\"target\":\"https://example.com\"}\n```";
+        let v1 = extract_json_object(fenced).expect("fenced json");
+        assert_eq!(v1["action"], "open");
+        assert_eq!(v1["target"], "https://example.com");
+
+        let wrapped = "Sure, here is the step:\n{\"action\":\"batch\",\"steps\":[{\"action\":\"click\",\"x\":10,\"y\":20},{\"action\":\"paste\",\"text\":\"hi\"}]}\nDone!";
+        let v2 = extract_json_object(wrapped).expect("wrapped batch json");
+        assert_eq!(v2["action"], "batch");
+        assert_eq!(v2["steps"].as_array().unwrap().len(), 2);
+    }
 }

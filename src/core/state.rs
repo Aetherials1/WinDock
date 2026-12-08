@@ -62,6 +62,22 @@ pub struct HudEvent {
 }
 
 #[derive(Debug, Clone)]
+pub struct LyricWord {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LyricLine {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+    pub words: Vec<LyricWord>,
+    pub is_word_synced: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct MediaSnapshot {
     pub active: bool,
     pub is_playing: bool,
@@ -75,13 +91,17 @@ pub struct MediaSnapshot {
     pub thumbnail_rgba: Option<(u32, u32, Vec<u8>)>,
     pub album_color: Rgba,
     pub lyrics_line: String,
-    pub synced_lyrics: Vec<(f64, String)>,
+    pub synced_lyrics: Vec<LyricLine>,
+    pub lyrics_loading: bool,
+    pub lyrics_track_key: String,
+    pub seek_drag_ratio: Option<f32>,
+    pub seek_hold_until: Option<Instant>,
     pub audio_peak: f32,
     pub spectrum: [f32; 32],
 }
 
 impl MediaSnapshot {
-    /// Smooth 60 FPS interpolated playback position between Windows GSMTC updates!
+    /// Smooth 60-120 FPS interpolated playback position between Windows GSMTC updates.
     pub fn smooth_position_sec(&self) -> f64 {
         let base = if self.is_playing {
             self.position_sec + self.position_updated_at.elapsed().as_secs_f64()
@@ -89,6 +109,34 @@ impl MediaSnapshot {
             self.position_sec
         };
         base.clamp(0.0, self.duration_sec.max(1.0))
+    }
+
+    /// Authoritative position for UI rendering: returns the exact dragged scrubber
+    /// timestamp while dragging (`seek_drag_ratio`), otherwise `smooth_position_sec()`.
+    pub fn effective_position_sec(&self) -> f64 {
+        if let Some(ratio) = self.seek_drag_ratio {
+            (ratio.clamp(0.0, 1.0) as f64) * self.duration_sec.max(1.0)
+        } else {
+            self.smooth_position_sec()
+        }
+    }
+
+    /// Returns the index of the currently active lyric line (with a smooth intro lead-in).
+    pub fn active_lyric_index(&self, pos_sec: f64) -> Option<usize> {
+        if self.synced_lyrics.is_empty() {
+            return None;
+        }
+        if let Some(idx) = self
+            .synced_lyrics
+            .iter()
+            .rposition(|line| line.start_sec <= pos_sec + 0.08)
+        {
+            Some(idx)
+        } else if self.synced_lyrics[0].start_sec <= pos_sec + 2.0 {
+            Some(0)
+        } else {
+            Some(0)
+        }
     }
 }
 
@@ -108,6 +156,10 @@ impl Default for MediaSnapshot {
             album_color: Rgba::hex(0x0a84ff),
             lyrics_line: String::new(),
             synced_lyrics: Vec::new(),
+            lyrics_loading: false,
+            lyrics_track_key: String::new(),
+            seek_drag_ratio: None,
+            seek_hold_until: None,
             audio_peak: 0.0,
             spectrum: [0.0; 32],
         }
@@ -120,6 +172,26 @@ pub struct BluetoothDevice {
     pub connected: bool,
     pub battery_pct: Option<u8>,
     pub kind: String, // "headphones" | "mouse" | "keyboard" | "device"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioDropdown {
+    None,
+    Output,
+    Input,
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioSessionItem {
+    pub pid: u32,
+    pub key: String,
+    pub display_name: String,
+    pub exe_path: String,
+    pub icon_rgba: Option<Arc<(u32, u32, Vec<u8>)>>,
+    pub volume: f32, // 0..100
+    pub muted: bool,
+    pub peak: f32,   // 0..1
+    pub is_system: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +215,7 @@ pub struct SystemTelemetry {
     pub mic_level: f32,
     pub audio_outputs: Vec<(String, String, bool)>, // (id, name, active)
     pub audio_inputs: Vec<(String, String, bool)>,
+    pub audio_sessions: Vec<AudioSessionItem>,
     pub bluetooth_devices: Vec<BluetoothDevice>,
     pub wifi_connected: bool,
     pub bluetooth_on: bool,
@@ -178,6 +251,7 @@ impl Default for SystemTelemetry {
             mic_level: 0.0,
             audio_outputs: Vec::new(),
             audio_inputs: Vec::new(),
+            audio_sessions: Vec::new(),
             bluetooth_devices: Vec::new(),
             wifi_connected: true,
             bluetooth_on: true,
@@ -537,7 +611,20 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 pub struct PairedPhone {
     pub token: String,
     pub name: String,
+    pub peer_ip: String,
+    pub ua_hash: String,
     pub connected_epoch: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingPhonePair {
+    pub id: String,
+    pub device_name: String,
+    pub peer_ip: String,
+    pub ua_hash: String,
+    pub token: String,
+    pub requested_epoch: i64,
+    pub status: u8, // 0 = pending, 1 = approved, 2 = denied
 }
 
 #[derive(Debug, Clone)]
@@ -546,9 +633,13 @@ pub struct PhoneDeckState {
     pub deck_server_url: Option<String>,
     pub deck_enabled: bool,
     pub pin_code: String,
+    pub pin_created_epoch: i64,
     pub paired_devices: Vec<PairedPhone>,
+    pub pending_pairs: Vec<PendingPhonePair>,
     pub auth_failures: Vec<Instant>,
     pub auth_failures_by_ip: HashMap<String, Vec<Instant>>,
+    pub fail_streaks: HashMap<String, u32>,
+    pub lockout_until: HashMap<String, Instant>,
     pub pending_device: Option<String>,
     pub allowed_devices: Vec<String>,
     pub sent_count: u32,
@@ -557,6 +648,24 @@ pub struct PhoneDeckState {
 
 impl PhoneDeckState {
     pub const SESSION_TTL_SECS: i64 = 86_400; // 24 hours
+    pub const PIN_TTL_SECS: i64 = 300; // 5 minutes
+
+    pub fn pin_remaining_secs(&self) -> u32 {
+        Self::PIN_TTL_SECS
+            .saturating_sub(now_epoch().saturating_sub(self.pin_created_epoch))
+            .max(0) as u32
+    }
+
+    pub fn ensure_fresh_pin(&mut self, salt: u64) -> bool {
+        if now_epoch().saturating_sub(self.pin_created_epoch) >= Self::PIN_TTL_SECS {
+            self.pin_code = Self::generate_pin(salt);
+            self.pin_created_epoch = now_epoch();
+            self.pending_pairs.retain(|p| p.status == 0 && now_epoch().saturating_sub(p.requested_epoch) < 90);
+            true
+        } else {
+            false
+        }
+    }
 
     pub fn generate_pin(_salt: u64) -> String {
         // Rejection-sampled uniform 6-digit PIN from Windows OS CSPRNG (100_000..=999_999)
@@ -589,9 +698,15 @@ impl PhoneDeckState {
 
     pub fn regenerate_pin(&mut self, salt: u64) {
         self.pin_code = Self::generate_pin(salt);
-        self.paired_devices.clear();
+        self.pin_created_epoch = now_epoch();
+        self.pending_pairs.clear();
         self.auth_failures.clear();
         self.auth_failures_by_ip.clear();
+    }
+
+    pub fn revoke_all_devices(&mut self, salt: u64) {
+        self.paired_devices.clear();
+        self.regenerate_pin(salt);
     }
 
     pub fn is_rate_limited_for(&mut self, peer_ip: &str) -> bool {
@@ -611,25 +726,61 @@ impl PhoneDeckState {
         false
     }
 
-    pub fn verify_pin_and_pair(&mut self, pin: &str, device_name: &str, salt: u64, peer_ip: &str) -> Result<String, &'static str> {
-        if self.is_rate_limited_for(peer_ip) {
-            return Err("Too many attempts. Wait 60 seconds.");
+    pub fn request_pin_pair(
+        &mut self,
+        pin: &str,
+        device_name: &str,
+        salt: u64,
+        peer_ip: &str,
+        ua_hash: &str,
+    ) -> Result<String, String> {
+        let now_i = Instant::now();
+        if let Some(&until) = self.lockout_until.get(peer_ip) {
+            if until > now_i {
+                let rem = until.duration_since(now_i).as_secs().max(1);
+                return Err(format!("Too many attempts. Wait {}s.", rem));
+            }
         }
+        if self.is_rate_limited_for(peer_ip) {
+            return Err("Too many attempts. Wait 60s.".into());
+        }
+        self.ensure_fresh_pin(salt);
         let clean: String = pin.chars().filter(|c| c.is_ascii_digit()).collect();
         let ok = ct_eq(clean.as_bytes(), self.pin_code.as_bytes());
         if !ok {
-            let now = Instant::now();
-            self.auth_failures.push(now);
+            self.auth_failures.push(now_i);
             if self.auth_failures_by_ip.len() >= 64 && !self.auth_failures_by_ip.contains_key(peer_ip) {
-                let cutoff = now - std::time::Duration::from_secs(60);
+                let cutoff = now_i - std::time::Duration::from_secs(60);
                 self.auth_failures_by_ip.retain(|_, v| {
                     v.retain(|&t| t > cutoff);
                     !v.is_empty()
                 });
             }
-            self.auth_failures_by_ip.entry(peer_ip.to_string()).or_default().push(now);
-            return Err("Incorrect PIN");
+            self.auth_failures_by_ip.entry(peer_ip.to_string()).or_default().push(now_i);
+            let streak = self.fail_streaks.entry(peer_ip.to_string()).or_insert(0);
+            *streak += 1;
+            let lock_secs = if *streak >= 8 {
+                300
+            } else if *streak >= 5 {
+                60
+            } else if *streak >= 3 {
+                15
+            } else {
+                0
+            };
+            if lock_secs > 0 {
+                self.lockout_until
+                    .insert(peer_ip.to_string(), now_i + std::time::Duration::from_secs(lock_secs));
+                return Err(format!("Incorrect PIN. Locked for {}s.", lock_secs));
+            }
+            return Err("Incorrect PIN".into());
         }
+
+        self.fail_streaks.remove(peer_ip);
+        self.lockout_until.remove(peer_ip);
+        let mut id_raw = [0u8; 8];
+        csprng_fill(&mut id_raw);
+        let pair_id: String = id_raw.iter().map(|b| format!("{:02x}", b)).collect();
         let tok = Self::generate_token(salt, &self.pin_code);
         let safe_name: String = device_name
             .chars()
@@ -637,28 +788,95 @@ impl PhoneDeckState {
             .take(32)
             .collect();
         let dev_name = if safe_name.trim().is_empty() { "Phone".to_string() } else { safe_name };
-        self.paired_devices.retain(|d| d.name != dev_name);
+        let now_ep = now_epoch();
+        self.pending_pairs.retain(|p| now_ep.saturating_sub(p.requested_epoch) < 90 && !(p.peer_ip == peer_ip && p.status == 0));
+        self.pending_pairs.insert(
+            0,
+            PendingPhonePair {
+                id: pair_id.clone(),
+                device_name: dev_name,
+                peer_ip: peer_ip.to_string(),
+                ua_hash: ua_hash.to_string(),
+                token: tok,
+                requested_epoch: now_ep,
+                status: 0,
+            },
+        );
+        while self.pending_pairs.len() > 6 {
+            self.pending_pairs.pop();
+        }
+        Ok(pair_id)
+    }
+
+    pub fn approve_pending_pair(&mut self, pair_id: &str, salt: u64) -> Option<String> {
+        let p = self.pending_pairs.iter_mut().find(|x| x.id == pair_id && x.status == 0)?;
+        p.status = 1;
+        let dev_name = p.device_name.clone();
+        let peer_ip = p.peer_ip.clone();
+        let ua_hash = p.ua_hash.clone();
+        let tok = p.token.clone();
+
+        self.paired_devices.retain(|d| !(d.name == dev_name && d.peer_ip == peer_ip));
         self.paired_devices.insert(
             0,
             PairedPhone {
-                token: tok.clone(),
-                name: dev_name,
+                token: tok,
+                name: dev_name.clone(),
+                peer_ip,
+                ua_hash,
                 connected_epoch: now_epoch(),
             },
         );
         while self.paired_devices.len() > 8 {
             self.paired_devices.pop();
         }
-        Ok(tok)
+        // Burn used PIN immediately while keeping already-paired devices connected
+        self.pin_code = Self::generate_pin(salt);
+        self.pin_created_epoch = now_epoch();
+        Some(dev_name)
     }
 
-    pub fn validate_token(&self, tok: &str) -> bool {
+    pub fn deny_pending_pair(&mut self, pair_id: &str) {
+        if let Some(p) = self.pending_pairs.iter_mut().find(|x| x.id == pair_id) {
+            p.status = 2;
+            p.token.clear();
+        }
+    }
+
+    /// Returns `(status, optional_one_time_token)`: `0 = pending, 1 = approved, 2 = denied`.
+    pub fn take_pair_status(&mut self, pair_id: &str, peer_ip: &str, ua_hash: &str) -> (u8, Option<String>) {
+        let now_ep = now_epoch();
+        let Some(pos) = self.pending_pairs.iter().position(|p| p.id == pair_id) else {
+            return (2, None);
+        };
+        let p = &mut self.pending_pairs[pos];
+        if p.peer_ip != peer_ip || p.ua_hash != ua_hash || now_ep.saturating_sub(p.requested_epoch) > 90 {
+            self.pending_pairs.remove(pos);
+            return (2, None);
+        }
+        match p.status {
+            1 => {
+                let tok = std::mem::take(&mut p.token);
+                self.pending_pairs.remove(pos);
+                (1, if tok.is_empty() { None } else { Some(tok) })
+            }
+            2 => {
+                self.pending_pairs.remove(pos);
+                (2, None)
+            }
+            _ => (0, None),
+        }
+    }
+
+    pub fn validate_token_for(&self, tok: &str, peer_ip: &str, ua_hash: &str) -> bool {
         if tok.len() != 64 {
             return false;
         }
         let now = now_epoch();
         self.paired_devices.iter().any(|d| {
             now.saturating_sub(d.connected_epoch) <= Self::SESSION_TTL_SECS
+                && d.peer_ip == peer_ip
+                && d.ua_hash == ua_hash
                 && ct_eq(d.token.as_bytes(), tok.as_bytes())
         })
     }
@@ -706,9 +924,10 @@ pub struct AppState {
     pub timer_break: bool,
     pub timer_remaining_secs: u32,
 
-    // Call & camera
+    // Audio & call timer
     pub call_active_secs: u32,
-    pub camera_preview_on: bool,
+    pub audio_sessions_scroll: usize,
+    pub audio_dropdown: AudioDropdown,
 
     // Widget feeds
     pub weather: WeatherData,
@@ -802,7 +1021,8 @@ impl AppState {
             timer_remaining_secs: focus_secs,
 
             call_active_secs: 0,
-            camera_preview_on: false,
+            audio_sessions_scroll: 0,
+            audio_dropdown: AudioDropdown::None,
 
             weather: WeatherData::default(),
             calendar_events: Vec::new(),
@@ -831,9 +1051,13 @@ impl AppState {
                 deck_server_url: None,
                 deck_enabled: true,
                 pin_code: PhoneDeckState::generate_pin(1),
+                pin_created_epoch: now_epoch(),
                 paired_devices: Vec::new(),
+                pending_pairs: Vec::new(),
                 auth_failures: Vec::new(),
                 auth_failures_by_ip: HashMap::new(),
+                fail_streaks: HashMap::new(),
+                lockout_until: HashMap::new(),
                 pending_device: None,
                 allowed_devices: Vec::new(),
                 sent_count: 0,
@@ -907,7 +1131,7 @@ impl AppState {
             icon_rgba: None,
             expires_at: Instant::now() + std::time::Duration::from_millis(ms * mult),
         });
-        if matches!(kind, HudKind::Notification | HudKind::DownloadDone | HudKind::Reminder | HudKind::TimerDone) {
+        if matches!(kind, HudKind::DownloadDone | HudKind::Reminder | HudKind::TimerDone) {
             self.push_notice("WinDock", title_s, sub_s, color.unwrap_or(self.windows_accent), None, None);
         }
         self.needs_redraw = true;
@@ -954,13 +1178,31 @@ impl AppState {
         icon_rgba: Option<Arc<(u32, u32, Vec<u8>)>>,
         action_path: Option<String>,
     ) {
+        let app_s = app.into();
+        let title_s = title.into();
+        let body_s = body.into();
+        let now_ep = now_epoch();
+        if let Some(existing) = self.notices.iter_mut().take(12).find(|n| {
+            n.app.eq_ignore_ascii_case(&app_s)
+                && n.title == title_s
+                && n.body == body_s
+                && now_ep.saturating_sub(n.timestamp_secs) < 120
+        }) {
+            existing.timestamp_secs = now_ep;
+            existing.unread = true;
+            if existing.icon_rgba.is_none() && icon_rgba.is_some() {
+                existing.icon_rgba = icon_rgba;
+            }
+            self.mark_dirty(DIRTY_ISLAND | DIRTY_TASKBAR);
+            return;
+        }
         self.hud_seq += 1;
         self.notices.push_front(NoticeItem {
             id: self.hud_seq,
-            app: app.into(),
-            title: title.into(),
-            body: body.into(),
-            timestamp_secs: now_epoch(),
+            app: app_s,
+            title: title_s,
+            body: body_s,
+            timestamp_secs: now_ep,
             accent,
             icon_rgba,
             action_path,
@@ -969,7 +1211,7 @@ impl AppState {
         while self.notices.len() > 60 {
             self.notices.pop_back();
         }
-        self.needs_redraw = true;
+        self.mark_dirty(DIRTY_ISLAND | DIRTY_TASKBAR);
     }
 
     pub fn current_mode(&self) -> IslandMode {

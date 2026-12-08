@@ -170,6 +170,27 @@ impl GpuCore {
             }
         }
     }
+
+    pub fn measure_text_width(&self, text: &str, fmt: &IDWriteTextFormat) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        unsafe {
+            let wide = HSTRING::from(text);
+            let Ok(layout) = self
+                .dwrite
+                .CreateTextLayout(wide.as_wide(), fmt, 4096.0, 128.0)
+            else {
+                return text.chars().count() as f32 * 7.0;
+            };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_ok() {
+                m.widthIncludingTrailingWhitespace
+            } else {
+                text.chars().count() as f32 * 7.0
+            }
+        }
+    }
 }
 
 const EMBEDDED_FONTS: &[(&str, &[u8])] = &[

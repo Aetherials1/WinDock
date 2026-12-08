@@ -54,6 +54,50 @@ fn is_allowed_localhost_host(host_val: &str) -> bool {
     matches!(bare, "127.0.0.1" | "localhost" | "::1")
 }
 
+fn is_private_lan_ip(ip: &str) -> bool {
+    let clean = ip.trim().trim_start_matches("::ffff:");
+    if clean == "127.0.0.1" || clean == "::1" || clean.starts_with("10.") || clean.starts_with("192.168.") {
+        return true;
+    }
+    if let Some(rest) = clean.strip_prefix("172.") {
+        if let Some(second) = rest.split('.').next().and_then(|x| x.parse::<u8>().ok()) {
+            return (16..=31).contains(&second);
+        }
+    }
+    let low = clean.to_ascii_lowercase();
+    low.starts_with("fe80:") || low.starts_with("fc") || low.starts_with("fd")
+}
+
+fn header_ua_hash(hdr_str: &str) -> String {
+    let ua = hdr_str
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("user-agent") {
+                Some(v.trim())
+            } else {
+                None
+            }
+        })
+        .unwrap_or("");
+    let mut h = 14695981039346656037u64;
+    for b in ua.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    format!("{:016x}", h)
+}
+
+fn has_windock_client_header(hdr_str: &str) -> bool {
+    hdr_str.lines().any(|l| {
+        if let Some((k, v)) = l.split_once(':') {
+            k.trim().eq_ignore_ascii_case("x-windock-client") && v.trim() == "1"
+        } else {
+            false
+        }
+    })
+}
+
 fn sanitize_header_filename(name: &str) -> String {
     let clean: String = name
         .chars()
@@ -378,34 +422,48 @@ fn handle_phone_deck_http(mut stream: TcpStream, state: SharedState) {
         .unwrap_or_else(|_| "unknown".into());
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
-    // 1. Public PIN Authentication Endpoint (`POST /api/auth`) with per-IP brute-force rate limiting!
+    if !is_private_lan_ip(&peer_ip) {
+        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden");
+        return;
+    }
+    let ua_hash = header_ua_hash(&hdr_str);
+    let is_post = first.starts_with("POST ");
+
+    // 1. Public PIN Authentication Endpoint (`POST /api/auth`) with exponential lockout + PC confirmation!
     if path.starts_with("/api/auth") {
         let j: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
         let pin = j.get("pin").and_then(|x| x.as_str()).unwrap_or("");
         let dev = j.get("device").and_then(|x| x.as_str()).unwrap_or("Phone").chars().take(32).collect::<String>();
         let res = if let Ok(mut st) = state.write() {
             let salt = st.hud_seq.wrapping_add(17);
-            match st.phone_deck.verify_pin_and_pair(pin, &dev, salt, &peer_ip) {
-                Ok(tok) => {
-                    st.push_hud(HudKind::DeviceConnected, format!("{} paired", dev), "PC Deck & Phone Share unlocked", None, Some(COLOR_GREEN), 2800);
-                    Ok(tok)
+            match st.phone_deck.request_pin_pair(pin, &dev, salt, &peer_ip, &ua_hash) {
+                Ok(pair_id) => {
+                    st.push_hud(
+                        HudKind::DeviceConnected,
+                        format!("Pair {}?", dev),
+                        format!("{} wants to connect", peer_ip),
+                        None,
+                        Some(COLOR_GREEN),
+                        12_000,
+                    );
+                    Ok(pair_id)
                 }
                 Err(msg) => Err(msg),
             }
         } else {
-            Err("Busy")
+            Err("Busy".to_string())
         };
         match res {
-            Ok(tok) => {
-                let b = serde_json::json!({"ok": true, "device": dev}).to_string();
+            Ok(pair_id) => {
+                let b = serde_json::json!({"ok": true, "pending": true, "pair_id": pair_id}).to_string();
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nSet-Cookie: np_session={}; HttpOnly; SameSite=Strict; Max-Age=86400; Path=/\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
-                    tok, b.len(), b
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    b.len(), b
                 );
                 let _ = stream.write_all(resp.as_bytes());
             }
             Err(err) => {
-                let code = if err.contains("Too many") { "429 Too Many Requests" } else { "401 Unauthorized" };
+                let code = if err.contains("Too many") || err.contains("Locked") { "429 Too Many Requests" } else { "401 Unauthorized" };
                 let b = serde_json::json!({"ok": false, "error": err}).to_string();
                 let resp = format!(
                     "HTTP/1.1 {}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
@@ -417,11 +475,35 @@ fn handle_phone_deck_http(mut stream: TcpStream, state: SharedState) {
         return;
     }
 
+    // 1b. Pairing Approval Polling Endpoint (`GET /api/pair-status?id=...`)
+    if path.starts_with("/api/pair-status") {
+        let pair_id = path.split("id=").nth(1).unwrap_or("").split('&').next().unwrap_or("");
+        let (status, tok_opt) = state
+            .write()
+            .map(|mut st| st.phone_deck.take_pair_status(pair_id, &peer_ip, &ua_hash))
+            .unwrap_or((2, None));
+        let (status_s, extra_hdr) = match (status, tok_opt) {
+            (1, Some(tok)) => (
+                "approved",
+                format!("Set-Cookie: np_session={}; HttpOnly; SameSite=Strict; Max-Age=86400; Path=/\r\n", tok),
+            ),
+            (0, _) => ("pending", String::new()),
+            _ => ("denied", String::new()),
+        };
+        let b = serde_json::json!({"status": status_s}).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\n{}Cache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            extra_hdr, b.len(), b
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
     // 2. Logout / Revoke Endpoint
     if path.starts_with("/api/logout") {
         if let Ok(mut st) = state.write() {
             st.phone_deck.revoke_token(&token);
-            st.needs_redraw = true;
+            st.mark_dirty(crate::core::state::DIRTY_ISLAND);
         }
         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nSet-Cookie: np_session=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/\r\nContent-Length: 2\r\n\r\nok");
         return;
@@ -432,7 +514,7 @@ fn handle_phone_deck_http(mut stream: TcpStream, state: SharedState) {
         .map(|s| {
             let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Desk PC".into());
             (
-                s.phone_deck.validate_token(&token),
+                s.phone_deck.validate_token_for(&token, &peer_ip, &ua_hash),
                 host,
                 s.phone_deck.deck_enabled,
                 s.settings.phone_share,
@@ -458,9 +540,9 @@ fn handle_phone_deck_http(mut stream: TcpStream, state: SharedState) {
         return;
     }
 
-    // Enforce PIN-paired session token on EVERY API, clipboard, file download & control endpoint!
-    if !authed {
-        let err_body = r#"{"error":"PIN required"}"#;
+    // Enforce PIN-paired session token (+ custom CSRF header on POSTs) on EVERY control/API endpoint!
+    if !authed || (is_post && !has_windock_client_header(&hdr_str)) {
+        let err_body = if !authed { r#"{"error":"PIN required"}"# } else { r#"{"error":"Missing client header"}"# };
         let resp = format!(
             "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
             err_body.len(),

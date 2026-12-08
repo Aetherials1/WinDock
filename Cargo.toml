@@ -1,6 +1,6 @@
 [package]
 name = "windock"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight native Rust Dynamic Island, Liquid Glass Taskbar, Desktop Widgets, and AI Vision assistant for Windows built on Direct3D 11, Direct2D, DirectWrite, and DirectComposition."

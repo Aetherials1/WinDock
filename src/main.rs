@@ -8,14 +8,15 @@ mod windows_extra;
 
 use crate::core::config::{
     AppRule, AppRuleBehaviour, DesktopWidgetPlacement, IslandPosition, IslandShape,
-    PillVisualizer, ProgressBarStyle, ReminderItem, Settings, SurfaceLook, TodoItem, WebPin,
+    PillVisualizer, ReminderItem, Settings, SurfaceLook, TodoItem, WebPin,
     WidgetKind, HOTKEY_ACTIONS,
 };
 use crate::core::spring::{target_frame_ms, IslandSprings, SpringValue, SPRING_SNAPPY};
 use crate::core::state::{
-    now_epoch, register_ui_wake, AgentSession, AgentStatus, AppState, DictationTarget, HudKind,
-    IslandMode, SharedState, ShelfFile, DIRTY_ALL, DIRTY_ALTTAB, DIRTY_CHAT, DIRTY_CTXMENU,
-    DIRTY_DICTATION, DIRTY_ISLAND, DIRTY_SETTINGS, DIRTY_STARTMENU, DIRTY_TASKBAR, DIRTY_WIDGETS,
+    now_epoch, register_ui_wake, AgentSession, AgentStatus, AppState, AudioDropdown,
+    DictationTarget, HudKind, IslandMode, SharedState, ShelfFile, DIRTY_ALL, DIRTY_ALTTAB,
+    DIRTY_CHAT, DIRTY_CTXMENU, DIRTY_DICTATION, DIRTY_ISLAND, DIRTY_SETTINGS, DIRTY_STARTMENU,
+    DIRTY_TASKBAR, DIRTY_WIDGETS,
 };
 use crate::core::theme::{COLOR_AMBER, COLOR_GREEN, COLOR_YELLOW};
 use crate::integrations::agents::{
@@ -55,8 +56,8 @@ use crate::render::canvas::Rect;
 use crate::render::dcomp::{GpuCore, WindowSurface};
 use crate::render::glass_shader::LiquidGlassPipeline;
 use crate::ui::island::{
-    compute_target_geometry, enabled_tabs, render_island_frame, FrameHits, UiAction, OVERLAY_H,
-    OVERLAY_W,
+    active_tab_center_x, compute_target_geometry, enabled_tabs, render_island_frame, FrameHits,
+    UiAction, OVERLAY_H, OVERLAY_W,
 };
 use crate::ui::settings_win::{
     render_settings_frame, SettingsAction, SettingsPage, SettingsUiState, SliderId, TextFieldId,
@@ -109,7 +110,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetSystemMetrics, GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
     SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, CS_HREDRAW,
-    CS_VREDRAW, HHOOK, HICON, HTCAPTION, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_CROSS,
+    CS_VREDRAW, HHOOK, HICON, HTCAPTION, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS,
     KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE,
     SW_SHOW, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WH_KEYBOARD_LL, WM_ACTIVATE,
@@ -165,9 +166,10 @@ fn post_ui_quit() {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum IslandDrag {
     Volume(Rect),
+    AppVolume(String, Rect),
     Brightness(Rect),
     Seek(Rect),
     WidgetToDesktop { kind: WidgetKind, start_screen: (i32, i32) },
@@ -201,11 +203,13 @@ struct Runtime {
     island_drag: Option<IslandDrag>,
     drag_ghost: Option<DragGhostWin>,
     pet_hop: f32,
+    last_lyric_track_key: String,
     exclude_capture_active: bool,
     screen_origin: (i32, i32),
     timer_interval_ms: u32,
     last_trim: Instant,
     did_startup_trim: bool,
+    pending_settings_save: Option<Instant>,
     last_main_rgn: Option<(i32, i32, i32, i32, i32)>,
 
     // Companion Windows (lazily created on demand -> 0 MB RAM until opened!)
@@ -510,11 +514,13 @@ fn main() {
             island_drag: None,
             drag_ghost: None,
             pet_hop: 0.0,
+            last_lyric_track_key: String::new(),
             exclude_capture_active: false,
             screen_origin: (ox, oy),
             timer_interval_ms: 16,
             last_trim: Instant::now(),
             did_startup_trim: false,
+            pending_settings_save: None,
             last_main_rgn: None,
 
             settings_hwnd: None,
@@ -663,6 +669,7 @@ unsafe fn register_class(
         hInstance: hinst.into(),
         hIcon: h_icon,
         hIconSm: h_icon_sm,
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
         lpszClassName: PCWSTR(cls.as_ptr()),
         ..Default::default()
     };
@@ -931,11 +938,19 @@ unsafe fn overlay_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 let dy = ly / rt.main_surf.dpi_scale;
                 rt.hover_pt = Some((dx, dy));
 
-                if let Some(drag) = rt.island_drag {
+                if let Some(drag) = rt.island_drag.clone() {
                     return match drag {
                         IslandDrag::Volume(r) => Some(UiAction::SetVolume((((dx - r.x) / r.w).clamp(0.0, 1.0)) * 100.0)),
+                        IslandDrag::AppVolume(key, r) => Some(UiAction::SetAppVolume(key, (((dx - r.x) / r.w).clamp(0.0, 1.0)) * 100.0)),
                         IslandDrag::Brightness(r) => Some(UiAction::SetBrightness((((dx - r.x) / r.w).clamp(0.05, 1.0)) * 100.0)),
-                        IslandDrag::Seek(r) => Some(UiAction::MediaSeek(((dx - r.x) / r.w).clamp(0.0, 1.0))),
+                        IslandDrag::Seek(r) => {
+                            let ratio = ((dx - r.x) / r.w).clamp(0.0, 1.0);
+                            if let Ok(mut st) = rt.state.write() {
+                                st.media.seek_drag_ratio = Some(ratio);
+                                st.mark_dirty(DIRTY_ISLAND);
+                            }
+                            None
+                        }
                         IslandDrag::WidgetToDesktop { .. } => None,
                     };
                 }
@@ -979,11 +994,31 @@ unsafe fn overlay_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 let Some(rt) = b.as_ref() else { return (None, None) };
                 let dx = lx / rt.main_surf.dpi_scale;
                 let dy = ly / rt.main_surf.dpi_scale;
-                let found = rt.hits.actions.iter().find(|(r, _)| r.contains(dx, dy)).map(|(_, a)| a.clone());
+                let mut found = rt.hits.actions.iter().find(|(r, _)| r.contains(dx, dy)).map(|(_, a)| a.clone());
+                if found.is_none() {
+                    if let Ok(st) = rt.state.read() {
+                        let ir = rt.hits.island_rect;
+                        if st.expanded && dy >= ir.y + 4.0 && dy <= ir.y + 38.0 {
+                            let tabs = crate::ui::island::enabled_tabs(&st);
+                            let (mut tx, slot_w, _) = crate::ui::island::tab_bar_metrics(&st, ir.x, ir.w);
+                            for panel in tabs {
+                                if dx >= tx && dx <= tx + slot_w {
+                                    found = Some(UiAction::SelectTab(panel));
+                                    break;
+                                }
+                                tx += slot_w;
+                            }
+                        }
+                    }
+                }
                 match found {
                     Some(UiAction::DragVolume(r)) => {
                         let v = (((dx - r.x) / r.w).clamp(0.0, 1.0)) * 100.0;
                         (Some(UiAction::SetVolume(v)), Some(IslandDrag::Volume(r)))
+                    }
+                    Some(UiAction::DragAppVolume(key, r)) => {
+                        let v = (((dx - r.x) / r.w).clamp(0.0, 1.0)) * 100.0;
+                        (Some(UiAction::SetAppVolume(key.clone(), v)), Some(IslandDrag::AppVolume(key, r)))
                     }
                     Some(UiAction::DragBrightness(r)) => {
                         let v = (((dx - r.x) / r.w).clamp(0.05, 1.0)) * 100.0;
@@ -991,7 +1026,11 @@ unsafe fn overlay_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                     }
                     Some(UiAction::DragSeek(r)) => {
                         let ratio = ((dx - r.x) / r.w).clamp(0.0, 1.0);
-                        (Some(UiAction::MediaSeek(ratio)), Some(IslandDrag::Seek(r)))
+                        if let Ok(mut st) = rt.state.write() {
+                            st.media.seek_drag_ratio = Some(ratio);
+                            st.mark_dirty(DIRTY_ISLAND);
+                        }
+                        (None, Some(IslandDrag::Seek(r)))
                     }
                     Some(UiAction::DragWidget(kind)) => {
                         let mut pt = POINT::default();
@@ -1002,14 +1041,15 @@ unsafe fn overlay_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 }
             });
             if let Some(d) = start_drag {
+                let is_widget = matches!(d, IslandDrag::WidgetToDesktop { .. });
                 SetCapture(hwnd);
                 RT.with(|c| {
                     if let Some(rt) = c.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
                         rt.island_drag = Some(d);
-                        if matches!(d, IslandDrag::WidgetToDesktop { .. }) {
+                        rt.timer_interval_ms = 8;
+                        let _ = SetTimer(hwnd, TIMER_FRAME, 8, None);
+                        if is_widget {
                             let _ = KillTimer(hwnd, TIMER_HOVER_CLOSE);
-                            rt.timer_interval_ms = 8;
-                            let _ = SetTimer(hwnd, TIMER_FRAME, 8, None);
                         }
                     }
                 });
@@ -1167,13 +1207,14 @@ unsafe fn overlay_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             let mut pt = POINT::default();
             let has_pt = GetCursorPos(&mut pt).is_ok();
             RT.with(|cell| {
-                if let Some(rt) = cell.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                if let Some(rt) = cell.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
                     let ly = if has_pt {
                         (pt.y - rt.screen_origin.1) as f32 / rt.main_surf.dpi_scale
                     } else {
                         0.0
                     };
                     let body_top = rt.hits.island_rect.y + 44.0;
+                    let mut tab_dir: Option<f32> = None;
                     if let Ok(mut st) = rt.state.write() {
                         if st.expanded {
                             // When cursor is over the scrollable Clipboard or Notices body, scroll entries smoothly!
@@ -1205,6 +1246,16 @@ unsafe fn overlay_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                                 st.mark_dirty(DIRTY_ISLAND);
                                 return;
                             }
+                            if ly > body_top && st.active_tab == crate::core::config::CardPanel::Call && st.telemetry.audio_sessions.len() > 3 {
+                                let max_off = st.telemetry.audio_sessions.len().saturating_sub(3);
+                                if delta < 0 {
+                                    st.audio_sessions_scroll = (st.audio_sessions_scroll + 1).min(max_off);
+                                } else {
+                                    st.audio_sessions_scroll = st.audio_sessions_scroll.saturating_sub(1);
+                                }
+                                st.mark_dirty(DIRTY_ISLAND);
+                                return;
+                            }
 
                             let tabs = enabled_tabs(&st);
                             if tabs.len() > 1 {
@@ -1214,9 +1265,14 @@ unsafe fn overlay_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                                 let next = ((cur as isize + step).rem_euclid(tabs.len() as isize)) as usize;
                                 st.active_tab = tabs[next];
                                 st.settings.last_panel = st.active_tab;
-                                st.needs_redraw = true;
+                                st.mark_dirty(DIRTY_ISLAND);
+                                tab_dir = Some(step as f32);
                             }
                         }
+                    }
+                    if let Some(dir) = tab_dir {
+                        rt.springs.trigger_tab_transition(dir);
+                        rt.pending_settings_save = Some(Instant::now() + Duration::from_millis(650));
                     }
                 }
             });
@@ -1584,6 +1640,23 @@ fn finish_island_drag_if_any() {
     }
     if let Some(drag) = finished {
         unsafe { let _ = ReleaseCapture(); }
+        if let IslandDrag::Seek(_) = drag {
+            let commit_sec = RT.with(|c| {
+                let Ok(b) = c.try_borrow() else { return None };
+                let rt = b.as_ref()?;
+                let mut st = rt.state.write().ok()?;
+                let ratio = st.media.seek_drag_ratio.take()?;
+                let target = (ratio.clamp(0.0, 1.0) as f64) * st.media.duration_sec.max(1.0);
+                st.media.position_sec = target;
+                st.media.position_updated_at = Instant::now();
+                st.media.seek_hold_until = Some(Instant::now() + Duration::from_millis(1400));
+                st.mark_dirty(DIRTY_ISLAND);
+                Some(target)
+            });
+            if let Some(sec) = commit_sec {
+                send_media_command(MediaCmd::SeekSeconds(sec));
+            }
+        }
         if let IslandDrag::WidgetToDesktop { kind, start_screen } = drag {
             let mut pt = POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_ok() {
@@ -1804,22 +1877,61 @@ fn tick_and_render_all() {
         let on_bat = !st_ro.telemetry.battery_charging;
         let expanding = st_ro.expanded;
         let target_g = compute_target_geometry(&st_ro);
+        let target_x = match st_ro.settings.position {
+            crate::core::config::IslandPosition::LeftEdge => {
+                if st_ro.settings.shape == crate::core::config::IslandShape::Notch {
+                    0.0
+                } else {
+                    st_ro.settings.top_gap.clamp(2.0, 24.0)
+                }
+            }
+            crate::core::config::IslandPosition::RightEdge => {
+                if st_ro.settings.shape == crate::core::config::IslandShape::Notch {
+                    (OVERLAY_W as f32 - target_g.0).max(0.0)
+                } else {
+                    (OVERLAY_W as f32 - target_g.0 - st_ro.settings.top_gap.clamp(2.0, 24.0)).max(0.0)
+                }
+            }
+            _ => (OVERLAY_W as f32 - target_g.0) * 0.5,
+        };
+        let want_tab_dot_x = active_tab_center_x(&st_ro, target_x, target_g.0);
+        let eff_pos = st_ro.media.effective_position_sec();
+        let want_lyric_idx = st_ro.media.active_lyric_index(eff_pos).unwrap_or(0) as f32;
+        let lyric_track_key = st_ro.media.lyrics_track_key.clone();
+        let hover_on_seek = rt.hover_pt.map(|(hx, hy)| {
+            rt.hits.actions.iter().any(|(rect, act)| matches!(act, UiAction::DragSeek(_)) && rect.contains(hx, hy))
+        }).unwrap_or(false);
+        let want_scrub_hover = if matches!(rt.island_drag, Some(IslandDrag::Seek(_))) || hover_on_seek { 1.0 } else { 0.0 };
         let alttab_active = st_ro.alt_tab_active;
         let start_open = st_ro.start_menu_open;
         let dict_rec = st_ro.dictation.recording;
         let dict_tx = st_ro.dictation.transcribing;
         let music_smooth = st_ro.media.is_playing;
+        let media_peak = st_ro.media.audio_peak;
+        let media_spectrum = st_ro.media.spectrum;
+        let audio_viz_active = music_smooth
+            || (expanding && st_ro.active_tab == crate::core::config::CardPanel::Call);
         let has_ambient_pulse = st_ro.settings.idle_shows == crate::core::config::IdleFaceKind::Pet
             || rt.pet_hop > 0.01
             || st_ro.settings.surface == SurfaceLook::CandyGlass
             || st_ro.agents.iter().any(|a| a.status == AgentStatus::Working);
-        let continuous_island = music_smooth || has_ambient_pulse;
+        let continuous_island = audio_viz_active || has_ambient_pulse;
         let pending_dirty = st_ro.dirty_mask | if st_ro.needs_redraw { DIRTY_ALL } else { 0 };
         drop(st_ro);
 
+        rt.springs.tab_dot_x.target = want_tab_dot_x;
+        rt.springs.scrub_hover.target = want_scrub_hover;
+        rt.springs.art_scale.target = if music_smooth { 1.0 } else { 0.94 };
+        if lyric_track_key != rt.last_lyric_track_key {
+            rt.last_lyric_track_key = lyric_track_key;
+            rt.springs.lyric_scroll.snap(want_lyric_idx);
+        } else {
+            rt.springs.lyric_scroll.target = want_lyric_idx;
+        }
+
         let min_ms = target_frame_ms(motion, on_bat);
-        let fast_interactive = rt.ctxmenu_open || start_open || alttab_active || rt.island_drag.is_some();
-        let throttle_ms = if music_smooth || fast_interactive || pending_dirty != 0 {
+        let fast_interactive = rt.ctxmenu_open || start_open || alttab_active || rt.island_drag.is_some() || rt.springs.is_animating();
+        let throttle_ms = if audio_viz_active || fast_interactive || pending_dirty != 0 {
             min_ms as u128
         } else if has_ambient_pulse {
             110
@@ -1833,6 +1945,8 @@ fn tick_and_render_all() {
 
         rt.springs.set_target(target_g.0, target_g.1, target_g.2, target_g.3, target_g.4);
         let mut island_moved = rt.springs.step(dt, expanding, speed, reduce);
+        let t_now = rt.start_time.elapsed().as_secs_f32();
+        rt.springs.step_audio_bars(dt, t_now, music_smooth, media_peak, &media_spectrum);
         if rt.pet_hop > 0.0 {
             rt.pet_hop = (rt.pet_hop - dt * 3.0).max(0.0);
             island_moved = true;
@@ -1863,9 +1977,9 @@ fn tick_and_render_all() {
 
         let any_moved = island_moved || alttab_moved || dict_moved;
         let dragging_now = rt.island_drag.is_some() || rt.dictation_drag.is_some();
-        let desired_ms = if dragging_now || alttab_moved || dict_moved {
-            8
-        } else if any_moved || pending_dirty != 0 || music_smooth || dict_rec {
+        let desired_ms = if dragging_now || alttab_moved || dict_moved || island_moved || audio_viz_active {
+            min_ms.max(8).min(12) as u32
+        } else if pending_dirty != 0 || dict_rec {
             min_ms.max(8).min(16) as u32
         } else if dict_tx {
             33
@@ -1878,6 +1992,14 @@ fn tick_and_render_all() {
             rt.timer_interval_ms = desired_ms;
             unsafe {
                 let _ = SetTimer(rt.main_hwnd, TIMER_FRAME, desired_ms, None);
+            }
+        }
+        if let Some(save_at) = rt.pending_settings_save {
+            if now >= save_at && !any_moved {
+                rt.pending_settings_save = None;
+                if let Ok(s) = rt.state.read().map(|st| st.settings.clone()) {
+                    std::thread::spawn(move || s.save());
+                }
             }
         }
         // Trim working set ONCE after startup (~12s) and at most every 180s when completely idle
@@ -1924,7 +2046,7 @@ fn tick_and_render_all() {
                         rt.pet_hop,
                         rt.hover_pt,
                     );
-                    let want_rgn = compute_main_window_rgn(
+                    let mut want_rgn = compute_main_window_rgn(
                         &st,
                         rt.hits.island_rect,
                         rt.hits.flare,
@@ -1933,7 +2055,40 @@ fn tick_and_render_all() {
                         rt.main_surf.width,
                         rt.main_surf.height,
                     );
-                    if rt.last_main_rgn != Some(want_rgn) {
+                    if island_moved {
+                        // During spring transitions, cover the union with target geometry once to avoid
+                        // calling SetWindowRgn ~45 times per animation (eliminates DWM stutter).
+                        let tgt_rect = Rect::new(target_x, target_g.3, target_g.0, target_g.1);
+                        let tgt_rgn = compute_main_window_rgn(
+                            &st,
+                            tgt_rect,
+                            target_g.4,
+                            target_g.2,
+                            rt.main_surf.dpi_scale,
+                            rt.main_surf.width,
+                            rt.main_surf.height,
+                        );
+                        want_rgn = (
+                            want_rgn.0.min(tgt_rgn.0),
+                            want_rgn.1.min(tgt_rgn.1),
+                            want_rgn.2.max(tgt_rgn.2),
+                            want_rgn.3.max(tgt_rgn.3),
+                            want_rgn.4.max(tgt_rgn.4),
+                        );
+                        let covered = rt
+                            .last_main_rgn
+                            .map(|prev| {
+                                prev.0 <= want_rgn.0
+                                    && prev.1 <= want_rgn.1
+                                    && prev.2 >= want_rgn.2
+                                    && prev.3 >= want_rgn.3
+                            })
+                            .unwrap_or(false);
+                        if !covered {
+                            rt.last_main_rgn = Some(want_rgn);
+                            deferred_main_rgn = Some((rt.main_hwnd, want_rgn));
+                        }
+                    } else if rt.last_main_rgn != Some(want_rgn) {
                         rt.last_main_rgn = Some(want_rgn);
                         deferred_main_rgn = Some((rt.main_hwnd, want_rgn));
                     }
@@ -2125,6 +2280,32 @@ fn toggle_expand() {
     });
 }
 
+fn browse_wallpaper_video_async() {
+    let st_clone = RT.with(|c| c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()).map(|rt| rt.state.clone()));
+    if let Some(st_arc) = st_clone {
+        std::thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+            let ps = r#"Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Videos|*.mp4;*.mov;*.mkv;*.webm;*.wmv;*.avi'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }"#;
+            if let Ok(out) = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", ps])
+                .creation_flags(0x0800_0000)
+                .output()
+            {
+                let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !path.is_empty() {
+                    if let Ok(mut st) = st_arc.write() {
+                        st.settings.live_wallpaper_file = path;
+                        st.settings.live_wallpaper = true;
+                        st.settings.save();
+                        st.mark_dirty(DIRTY_SETTINGS);
+                    }
+                    crate::core::state::notify_ui_wakeup();
+                }
+            }
+        });
+    }
+}
+
 fn apply_settings_change(mut f: impl FnMut(&mut Settings)) {
     let mut move_win: Option<(HWND, i32, i32)> = None;
     RT.with(|c| {
@@ -2165,14 +2346,65 @@ fn handle_ui_action(act: UiAction) {
     match act {
         UiAction::Expand => RT.with(|c| {
             if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
-                if let Ok(mut st) = rt.state.write() { st.expanded = true; st.needs_redraw = true; }
+                if let Ok(mut st) = rt.state.write() { st.expanded = true; st.mark_dirty(DIRTY_ISLAND); }
             }
         }),
-        UiAction::SelectTab(p) => {
-            apply_settings_change(|s| s.last_panel = p);
+        UiAction::OpenTab(p) => {
             RT.with(|c| {
-                if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
-                    if let Ok(mut st) = rt.state.write() { st.active_tab = p; st.needs_redraw = true; }
+                if let Some(rt) = c.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
+                    let dir = if let Ok(mut st) = rt.state.write() {
+                        let tabs = enabled_tabs(&st);
+                        let old_i = tabs.iter().position(|t| *t == st.active_tab).unwrap_or(0) as isize;
+                        let new_i = tabs.iter().position(|t| *t == p).unwrap_or(0) as isize;
+                        let changed = st.active_tab != p;
+                        st.expanded = true;
+                        st.active_tab = p;
+                        st.settings.last_panel = p;
+                        st.audio_dropdown = AudioDropdown::None;
+                        st.mark_dirty(DIRTY_ISLAND);
+                        if changed { Some(if new_i >= old_i { 1.0 } else { -1.0 }) } else { None }
+                    } else {
+                        None
+                    };
+                    if let Some(d) = dir {
+                        rt.springs.trigger_tab_transition(d);
+                    }
+                    if rt.timer_interval_ms > 16 {
+                        rt.timer_interval_ms = 16;
+                        unsafe { let _ = SetTimer(rt.main_hwnd, TIMER_FRAME, 16, None); }
+                    }
+                }
+            });
+        }
+        UiAction::SelectTab(p) => {
+            RT.with(|c| {
+                if let Some(rt) = c.try_borrow_mut().ok().as_deref_mut().and_then(|o| o.as_mut()) {
+                    let dir = if let Ok(mut st) = rt.state.write() {
+                        let tabs = enabled_tabs(&st);
+                        let old_i = tabs.iter().position(|t| *t == st.active_tab).unwrap_or(0) as isize;
+                        let new_i = tabs.iter().position(|t| *t == p).unwrap_or(0) as isize;
+                        let changed = st.active_tab != p;
+                        st.expanded = true;
+                        st.active_tab = p;
+                        st.settings.last_panel = p;
+                        st.audio_dropdown = AudioDropdown::None;
+                        st.web_adding = false;
+                        st.ai_assistant.prompt_focused = false;
+                        st.calc_focused = false;
+                        st.note_focused = false;
+                        st.mark_dirty(DIRTY_ISLAND);
+                        if changed { Some(if new_i >= old_i { 1.0 } else { -1.0 }) } else { None }
+                    } else {
+                        None
+                    };
+                    if let Some(d) = dir {
+                        rt.springs.trigger_tab_transition(d);
+                    }
+                    rt.pending_settings_save = Some(Instant::now() + Duration::from_millis(650));
+                    if rt.timer_interval_ms > 12 {
+                        rt.timer_interval_ms = 8;
+                        unsafe { let _ = SetTimer(rt.main_hwnd, TIMER_FRAME, 8, None); }
+                    }
                 }
             });
         }
@@ -2188,6 +2420,7 @@ fn handle_ui_action(act: UiAction) {
                     let t = (ratio as f64 * st.media.duration_sec.max(1.0)).clamp(0.0, st.media.duration_sec.max(1.0));
                     st.media.position_sec = t;
                     st.media.position_updated_at = Instant::now();
+                    st.media.seek_hold_until = Some(Instant::now() + Duration::from_millis(1400));
                     st.needs_redraw = true;
                     t
                 } else {
@@ -2197,16 +2430,10 @@ fn handle_ui_action(act: UiAction) {
             });
             send_media_command(MediaCmd::SeekSeconds(sec));
         }
-        UiAction::DragSeek(_) | UiAction::DragVolume(_) | UiAction::DragBrightness(_) | UiAction::DragWidget(_) => {}
-        UiAction::CycleProgressStyle => apply_settings_change(|s| {
-            let idx = ProgressBarStyle::ALL.iter().position(|x| *x == s.progress_bar).unwrap_or(0);
-            s.progress_bar = ProgressBarStyle::ALL[(idx + 1) % ProgressBarStyle::ALL.len()];
-        }),
+        UiAction::DragSeek(_) | UiAction::DragVolume(_) | UiAction::DragAppVolume(_, _) | UiAction::DragBrightness(_) | UiAction::DragWidget(_) => {}
         UiAction::CyclePillVis => apply_settings_change(|s| {
             s.visualizer = if s.visualizer == PillVisualizer::Bars { PillVisualizer::Pixels } else { PillVisualizer::Bars };
         }),
-        UiAction::ToggleLyrics => apply_settings_change(|s| s.show_lyrics = !s.show_lyrics),
-        UiAction::ToggleAlbumBg => apply_settings_change(|s| s.music_album_bg = !s.music_album_bg),
         UiAction::OpenShelfFile(i) => {
             let path = RT.with(|c| c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()).and_then(|rt| rt.state.read().ok().and_then(|s| s.shelf.get(i).map(|f| f.path.clone()))));
             if let Some(p) = path { shell_open(&p); }
@@ -2215,6 +2442,16 @@ fn handle_ui_action(act: UiAction) {
             let path = RT.with(|c| c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()).and_then(|rt| rt.state.read().ok().and_then(|s| s.shelf.get(i).map(|f| f.path.clone()))));
             if let Some(p) = path { reveal_in_explorer(&p); }
         }
+        UiAction::RemoveShelfFile(i) => RT.with(|c| {
+            if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                if let Ok(mut st) = rt.state.write() {
+                    if i < st.shelf.len() {
+                        st.shelf.remove(i);
+                        st.mark_dirty(DIRTY_ISLAND);
+                    }
+                }
+            }
+        }),
         UiAction::ClearShelf => RT.with(|c| {
             if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
                 if let Ok(mut st) = rt.state.write() { st.shelf.clear(); st.needs_redraw = true; }
@@ -2518,6 +2755,85 @@ fn handle_ui_action(act: UiAction) {
                 cycle_audio_output(&rt.state);
             }
         }),
+        UiAction::CycleAudioInput => RT.with(|c| {
+            if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                crate::integrations::system::cycle_audio_input(&rt.state);
+            }
+        }),
+        UiAction::ToggleAudioDropdown(dd) => RT.with(|c| {
+            if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                if let Ok(mut st) = rt.state.write() {
+                    st.audio_dropdown = if st.audio_dropdown == dd { AudioDropdown::None } else { dd };
+                    st.mark_dirty(DIRTY_ISLAND);
+                }
+            }
+        }),
+        UiAction::CloseAudioDropdown => RT.with(|c| {
+            if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                if let Ok(mut st) = rt.state.write() {
+                    st.audio_dropdown = AudioDropdown::None;
+                    st.mark_dirty(DIRTY_ISLAND);
+                }
+            }
+        }),
+        UiAction::SelectAudioOutput(id) => RT.with(|c| {
+            if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                crate::integrations::system::select_audio_endpoint(&rt.state, id, false);
+            }
+        }),
+        UiAction::SelectAudioInput(id) => RT.with(|c| {
+            if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                crate::integrations::system::select_audio_endpoint(&rt.state, id, true);
+            }
+        }),
+        UiAction::SetAppVolume(key, vol) => {
+            RT.with(|c| {
+                if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                    if let Ok(mut st) = rt.state.write() {
+                        for s in &mut st.telemetry.audio_sessions {
+                            if s.key == key {
+                                s.volume = vol;
+                                if vol >= 0.5 {
+                                    s.muted = false;
+                                }
+                            }
+                        }
+                        st.mark_dirty(DIRTY_ISLAND);
+                    }
+                }
+            });
+            std::thread::spawn(move || {
+                crate::integrations::system::set_app_session_volume(&key, vol);
+            });
+        }
+        UiAction::ToggleAppMute(key) => {
+            let new_m = crate::integrations::system::toggle_app_session_mute(&key);
+            RT.with(|c| {
+                if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                    if let Ok(mut st) = rt.state.write() {
+                        for s in &mut st.telemetry.audio_sessions {
+                            if s.key == key {
+                                s.muted = new_m.unwrap_or(!s.muted);
+                            }
+                        }
+                        st.mark_dirty(DIRTY_ISLAND);
+                    }
+                }
+            });
+        }
+        UiAction::ScrollAudioSessions(dir) => RT.with(|c| {
+            if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                if let Ok(mut st) = rt.state.write() {
+                    let max_off = st.telemetry.audio_sessions.len().saturating_sub(3);
+                    if dir > 0 {
+                        st.audio_sessions_scroll = (st.audio_sessions_scroll + 1).min(max_off);
+                    } else {
+                        st.audio_sessions_scroll = st.audio_sessions_scroll.saturating_sub(1);
+                    }
+                    st.mark_dirty(DIRTY_ISLAND);
+                }
+            }
+        }),
         UiAction::ToggleShape => apply_settings_change(|s| {
             s.shape = if s.shape == IslandShape::Notch { IslandShape::Island } else { IslandShape::Notch };
         }),
@@ -2576,8 +2892,17 @@ fn handle_ui_action(act: UiAction) {
                             st.notices_scroll = max_off;
                         }
                         st.mark_dirty(DIRTY_ISLAND | DIRTY_TASKBAR);
-                        st.push_hud(HudKind::Notification, "Dismissed notice", "", None, Some(COLOR_AMBER), 1300);
                     }
+                }
+            }
+        }),
+        UiAction::MarkAllNoticesRead => RT.with(|c| {
+            if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                if let Ok(mut st) = rt.state.write() {
+                    for n in &mut st.notices {
+                        n.unread = false;
+                    }
+                    st.mark_dirty(DIRTY_ISLAND | DIRTY_TASKBAR);
                 }
             }
         }),
@@ -2595,18 +2920,22 @@ fn handle_ui_action(act: UiAction) {
             }
         }),
         UiAction::OpenNotice(i) => {
-            let path = RT.with(|c| {
+            let open_info = RT.with(|c| {
                 let Ok(b) = c.try_borrow() else { return None };
                 let rt = b.as_ref()?;
                 let mut st = rt.state.write().ok()?;
                 let n = st.notices.get_mut(i)?;
                 n.unread = false;
-                let p = n.action_path.clone();
-                st.needs_redraw = true;
-                p
+                let res = (n.app.clone(), n.action_path.clone());
+                st.mark_dirty(DIRTY_ISLAND | DIRTY_TASKBAR);
+                Some(res)
             });
-            if let Some(p) = path {
-                shell_open(&p);
+            if let Some((app_name, path_opt)) = open_info {
+                if let Some(p) = path_opt.filter(|s| !s.is_empty()) {
+                    shell_open(&p);
+                } else {
+                    crate::integrations::system::focus_window_by_app_name(&app_name);
+                }
             }
         }
         UiAction::FocusAgent(i) => {
@@ -2910,15 +3239,55 @@ fn handle_ui_action(act: UiAction) {
                     let salt = (now_epoch() as u64).wrapping_mul(6364136223846793005) ^ (st.phone_deck.paired_devices.len() as u64);
                     st.phone_deck.regenerate_pin(salt);
                     let pin_fmt = st.phone_deck.formatted_pin();
-                    st.push_hud(HudKind::Notification, "New pairing PIN", format!("PIN: {} · previous sessions signed out", pin_fmt), None, Some(COLOR_GREEN), 3200);
+                    st.push_hud(HudKind::Notification, "New pairing PIN", format!("PIN: {} · expires in 5m", pin_fmt), None, Some(COLOR_GREEN), 3200);
                 }
             }
         }),
+        UiAction::ApprovePhonePair(pair_id) => RT.with(|c| {
+            if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                if let Ok(mut st) = rt.state.write() {
+                    let salt = (now_epoch() as u64).wrapping_mul(6364136223846793005) ^ st.hud_seq;
+                    if let Some(dev_name) = st.phone_deck.approve_pending_pair(&pair_id, salt) {
+                        st.push_hud(HudKind::DeviceConnected, format!("{} paired", dev_name), "Phone remote connected", None, Some(COLOR_GREEN), 2400);
+                    }
+                    st.mark_dirty(DIRTY_ISLAND);
+                }
+            }
+        }),
+        UiAction::DenyPhonePair(pair_id) => RT.with(|c| {
+            if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                if let Ok(mut st) = rt.state.write() {
+                    st.phone_deck.deny_pending_pair(&pair_id);
+                    if st.active_hud.as_ref().map(|h| h.kind == HudKind::DeviceConnected).unwrap_or(false) {
+                        st.active_hud = None;
+                    }
+                    st.mark_dirty(DIRTY_ISLAND);
+                }
+            }
+        }),
+        UiAction::CopyPhoneUrl => {
+            let url_opt = RT.with(|c| {
+                c.try_borrow().ok().as_deref().and_then(|o| o.as_ref())
+                    .and_then(|rt| rt.state.read().ok())
+                    .and_then(|s| s.phone_deck.phone_server_url.clone())
+            });
+            if let Some(u) = url_opt {
+                write_clipboard_text(&u);
+                RT.with(|c| {
+                    if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
+                        if let Ok(mut st) = rt.state.write() {
+                            st.push_hud(HudKind::Copied, "Phone URL copied", u, None, Some(COLOR_GREEN), 1800);
+                        }
+                    }
+                });
+            }
+        }
         UiAction::RevokePhone(idx) => RT.with(|c| {
             if let Some(rt) = c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()) {
                 if let Ok(mut st) = rt.state.write() {
                     if idx < st.phone_deck.paired_devices.len() {
                         let name = st.phone_deck.paired_devices.remove(idx).name;
+                        st.mark_dirty(DIRTY_ISLAND);
                         st.push_hud(HudKind::Notification, "Phone disconnected", name, None, Some(COLOR_AMBER), 2200);
                     }
                 }
@@ -3473,7 +3842,6 @@ fn handle_settings_action(hwnd: HWND, act: SettingsAction) {
         SettingsAction::SetMotion(v) => apply_settings_change(|s| s.motion = v),
         SettingsAction::SetVisualizer(v) => apply_settings_change(|s| s.visualizer = v),
         SettingsAction::SetMusicAlbumBg(v) => apply_settings_change(|s| s.music_album_bg = v),
-        SettingsAction::SetProgress(v) => apply_settings_change(|s| s.progress_bar = v),
 
         // Island
         SettingsAction::SetPosition(v) => apply_settings_change(|s| s.position = v),
@@ -3605,24 +3973,21 @@ fn handle_settings_action(hwnd: HWND, act: SettingsAction) {
         SettingsAction::SetStatsTempUnit(f) => apply_settings_change(|s| s.stats_fahrenheit = Some(f)),
 
         // Wallpaper
-        SettingsAction::ToggleLiveWallpaper => apply_settings_change(|s| s.live_wallpaper = !s.live_wallpaper),
-        SettingsAction::BrowseWallpaperVideo => {
-            let st_clone = RT.with(|c| c.try_borrow().ok().as_deref().and_then(|o| o.as_ref()).map(|rt| rt.state.clone()));
-            if let Some(st_arc) = st_clone {
-                std::thread::spawn(move || {
-                    let ps = r#"Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Videos|*.mp4;*.mov;*.mkv;*.webm;*.wmv;*.avi'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }"#;
-                    if let Ok(out) = std::process::Command::new("powershell").args(["-NoProfile", "-STA", "-Command", ps]).output() {
-                        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        if !path.is_empty() {
-                            if let Ok(mut st) = st_arc.write() {
-                                st.settings.live_wallpaper_file = path;
-                                st.settings.save();
-                                st.needs_redraw = true;
-                            }
-                        }
-                    }
-                });
+        SettingsAction::ToggleLiveWallpaper => {
+            let need_pick = RT.with(|c| {
+                c.try_borrow().ok().as_deref().and_then(|o| o.as_ref())
+                    .and_then(|rt| rt.state.read().ok())
+                    .map(|s| !s.settings.live_wallpaper && s.settings.live_wallpaper_file.trim().is_empty())
+                    .unwrap_or(false)
+            });
+            if need_pick {
+                browse_wallpaper_video_async();
+            } else {
+                apply_settings_change(|s| s.live_wallpaper = !s.live_wallpaper);
             }
+        }
+        SettingsAction::BrowseWallpaperVideo => {
+            browse_wallpaper_video_async();
         }
         SettingsAction::ResetWallpaperColors => apply_settings_change(|s| {
             s.live_wallpaper_hue = 0.0;
@@ -4442,7 +4807,11 @@ unsafe fn taskbar_wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                             open_windows_start_menu();
                         }
                     }
-                    TaskbarHit::AppWindow { all_hwnds, .. } => cycle_or_toggle_app_windows(&all_hwnds),
+                    TaskbarHit::AppWindow { all_hwnds, .. } => {
+                        close_context_menu();
+                        cycle_or_toggle_app_windows(&all_hwnds);
+                        wake_render_loop_mask(DIRTY_TASKBAR);
+                    }
                     TaskbarHit::PinnedApp { target, .. } => shell_open(&target),
                     TaskbarHit::MediaToggle => send_media_command(MediaCmd::TogglePlayPause),
                     TaskbarHit::TimerToggle => handle_ui_action(UiAction::ToggleTimer),

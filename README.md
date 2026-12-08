@@ -27,7 +27,7 @@ Written in pure Rust directly on Direct3D 11, Direct2D 1.1, DirectWrite, DirectC
   <tr>
     <td align="center" width="50%">
       <img src="assets/previews/island_music.png" alt="WinDock Music Island" /><br/>
-      <sub><b>Dynamic Island (Media & Wave Progress)</b></sub>
+      <sub><b>Dynamic Island (Media & Synced Lyrics)</b></sub>
     </td>
     <td align="center" width="50%">
       <img src="assets/previews/island_widgets.png" alt="WinDock Widgets Panel" /><br/>
@@ -69,7 +69,7 @@ Written in pure Rust directly on Direct3D 11, Direct2D 1.1, DirectWrite, DirectC
 | Area | Capabilities |
 | :--- | :--- |
 | **Dynamic Island & HUDs** | Top-center, left-edge, and right-edge vertical dock orientations; analytical spring physics (`Quick`, `Normal`, `Relaxed`); slim strip under maximized windows; 17 animated HUDs (volume, brightness, mic mute, Bluetooth/Wi-Fi, Caps Lock, battery, reminders, clipboard). |
-| **Media & Synced Lyrics** | WinRT Global System Media Transport Controls (GSMTC), automatic LRCLIB synced lyrics, 6 progress bar styles (`Wave`, `Pixels`, `Comet`, `Song shape`, `Simple`, `Hearts`), and live pill audio visualizers. |
+| **Media & Synced Lyrics** | WinRT Global System Media Transport Controls (GSMTC), automatic LRCLIB synced lyrics (verified word-by-word and sentence sync), default smooth audio playback progress bar with zero-jitter scrubbing, and live pill visualizers. |
 | **Custom Taskbar & 3D Switcher** | Full Windows taskbar replacement with hover zoom, Start menu, live system tray icons (left and right click), quick settings, and animated `Ring`, `Fan`, and `Flip 3D` Alt+Tab switcher with live window thumbnails. |
 | **Clipboard, Shelf & Utilities** | Instant `WM_CLIPBOARDUPDATE` history with one-by-one deletion and saved snippets, drag-and-drop file shelf (`WM_DROPFILES`), multi-monitor PNG screenshot tool, magnifying colour picker, and Downloads/Export watcher. |
 | **Desktop Widgets & Pets** | Draggable, persistent desktop widgets, 5 DayClock styles, World Clocks, System Stats, Quick Notes, and animated desktop pixel pets (`Cat`, `Dog`, `Bunny`). |

@@ -126,6 +126,15 @@ pub struct IslandSprings {
     pub pulse: SpringValue,
     pub content_alpha: SpringValue,
     pub hover_bulge: SpringValue,
+    pub tab_dot_x: SpringValue,
+    pub tab_slide_x: SpringValue,
+    pub tab_alpha: SpringValue,
+    pub lyric_scroll: SpringValue,
+    pub scrub_hover: SpringValue,
+    pub art_scale: SpringValue,
+    pub pill_bars: [f32; 6],
+    pub audio_bars: [f32; 24],
+    pub audio_peaks: [f32; 24],
 }
 
 impl IslandSprings {
@@ -139,6 +148,63 @@ impl IslandSprings {
             pulse: SpringValue::new(1.0),
             content_alpha: SpringValue::new(1.0),
             hover_bulge: SpringValue::new(0.0),
+            tab_dot_x: SpringValue::new(-1.0),
+            tab_slide_x: SpringValue::new(0.0),
+            tab_alpha: SpringValue::new(1.0),
+            lyric_scroll: SpringValue::new(0.0),
+            scrub_hover: SpringValue::new(0.0),
+            art_scale: SpringValue::new(1.0),
+            pill_bars: [0.22; 6],
+            audio_bars: [0.14; 24],
+            audio_peaks: [0.16; 24],
+        }
+    }
+
+    pub fn step_audio_bars(&mut self, dt: f32, time_sec: f32, playing: bool, peak: f32, spectrum: &[f32; 32]) {
+        let clamped_dt = dt.clamp(0.001, 0.05);
+        let atk = 1.0 - (-clamped_dt * 18.0).exp();
+        let rel = 1.0 - (-clamped_dt * 6.5).exp();
+        let live_peak = peak.clamp(0.0, 1.0);
+
+        for (i, bar) in self.pill_bars.iter_mut().enumerate() {
+            let target = if playing {
+                let s = spectrum[(i * 5) % 32];
+                let w1 = 0.5 + 0.5 * (time_sec * (3.1 + i as f32 * 0.55) + i as f32 * 1.15).sin();
+                let w2 = 0.5 + 0.5 * (time_sec * (5.2 - i as f32 * 0.35) + i as f32 * 2.3).sin();
+                let harmonic = 0.24 + 0.44 * w1 + 0.22 * w2;
+                let boost = (0.72 + live_peak * 0.55).clamp(0.65, 1.25);
+                (harmonic.max(s * 0.85) * boost).clamp(0.16, 1.0)
+            } else {
+                0.16
+            };
+            let k = if target > *bar { atk } else { rel };
+            *bar += (target - *bar) * k;
+        }
+
+        for i in 0..self.audio_bars.len() {
+            let s = spectrum[(i * 3) % 32];
+            let norm = i as f32 / 23.0;
+            // Warm bass -> bright presence curve across 24 bands
+            let tilt = 1.08 - norm * 0.28;
+            let envelope = 1.0 - ((i as f32 - 11.5).abs() / 14.5) * 0.24;
+            let target = if playing || live_peak > 0.015 {
+                let w1 = 0.5 + 0.5 * (time_sec * (2.5 + (i % 7) as f32 * 0.48) + i as f32 * 0.62).sin();
+                let w2 = 0.5 + 0.5 * (time_sec * (4.1 + (i % 5) as f32 * 0.36) + i as f32 * 1.35).cos();
+                let base = (0.14 + 0.42 * w1 + 0.24 * w2) * envelope * tilt;
+                let reactive = (live_peak * (0.62 + 0.55 * w1) + s * 0.42) * tilt;
+                base.max(reactive).clamp(0.08, 1.0)
+            } else {
+                // Gentle breathing baseline when idle so the spectrum stays alive without jitter
+                let wave = 0.5 + 0.5 * (time_sec * 1.5 - i as f32 * 0.36).sin();
+                (0.09 + 0.11 * wave * envelope).clamp(0.08, 0.24)
+            };
+            let k = if target > self.audio_bars[i] { atk } else { rel };
+            self.audio_bars[i] += (target - self.audio_bars[i]) * k;
+            if self.audio_bars[i] >= self.audio_peaks[i] {
+                self.audio_peaks[i] = self.audio_bars[i];
+            } else {
+                self.audio_peaks[i] = (self.audio_peaks[i] - clamped_dt * 0.48).max(self.audio_bars[i]);
+            }
         }
     }
 
@@ -149,6 +215,16 @@ impl IslandSprings {
         self.top_offset.target = y;
         self.flare.target = flare;
         self.pulse.target = 1.0;
+    }
+
+    pub fn trigger_tab_transition(&mut self, dir: f32) {
+        let sign = if dir < 0.0 { -1.0 } else { 1.0 };
+        self.tab_slide_x.value = (self.tab_slide_x.value * 0.25 + sign * 18.0).clamp(-24.0, 24.0);
+        self.tab_slide_x.target = 0.0;
+        self.tab_slide_x.velocity = 0.0;
+        self.tab_alpha.value = 0.55;
+        self.tab_alpha.target = 1.0;
+        self.tab_alpha.velocity = 0.0;
     }
 
     pub fn step(&mut self, dt: f32, expanding: bool, speed: AnimationSpeed, reduce_motion: bool) -> bool {
@@ -163,6 +239,18 @@ impl IslandSprings {
         active |= self.pulse.step(dt, SPRING_BOUNCY, sc, reduce_motion);
         active |= self.content_alpha.step(dt, SPRING_SETTLE, sc, reduce_motion);
         active |= self.hover_bulge.step(dt, SPRING_BOUNCY, sc, reduce_motion);
+        if self.tab_dot_x.target >= 0.0 {
+            if self.tab_dot_x.value < 0.0 {
+                self.tab_dot_x.snap(self.tab_dot_x.target);
+            } else {
+                active |= self.tab_dot_x.step(dt, SPRING_SNAPPY, sc, reduce_motion);
+            }
+        }
+        active |= self.tab_slide_x.step(dt, SPRING_SNAPPY, sc, reduce_motion);
+        active |= self.tab_alpha.step(dt, SPRING_SNAPPY, sc, reduce_motion);
+        active |= self.lyric_scroll.step(dt, SPRING_GENTLE, sc, reduce_motion);
+        active |= self.scrub_hover.step(dt, SPRING_SNAPPY, sc, reduce_motion);
+        active |= self.art_scale.step(dt, SPRING_MORPH, sc, reduce_motion);
         active
     }
 
@@ -174,6 +262,12 @@ impl IslandSprings {
             && self.flare.is_settled()
             && self.pulse.is_settled()
             && self.content_alpha.is_settled()
-            && self.hover_bulge.is_settled())
+            && self.hover_bulge.is_settled()
+            && (self.tab_dot_x.target < 0.0 || self.tab_dot_x.is_settled())
+            && self.tab_slide_x.is_settled()
+            && self.tab_alpha.is_settled()
+            && self.lyric_scroll.is_settled()
+            && self.scrub_hover.is_settled()
+            && self.art_scale.is_settled())
     }
 }
